@@ -1,0 +1,80 @@
+"""Content-based file type detection. Magic bytes win over the file extension.
+
+Returns a short type name: pdf, docx, xlsx, pptx, zip, txt, csv, png, jpeg, ..., or `unknown`.
+Types that Phase 2A cannot extract are still *detected* so users get a precise message.
+"""
+from __future__ import annotations
+
+import zipfile
+from pathlib import Path
+
+_SIGNATURES: list[tuple[bytes, int, str]] = [
+    (b"\x89PNG\r\n\x1a\n", 0, "png"),
+    (b"\xff\xd8\xff", 0, "jpeg"),
+    (b"GIF87a", 0, "gif"),
+    (b"GIF89a", 0, "gif"),
+    (b"ID3", 0, "mp3"),
+    (b"\xff\xfb", 0, "mp3"),
+    (b"\xff\xf3", 0, "mp3"),
+    (b"\xff\xf2", 0, "mp3"),
+    (b"\x1f\x8b", 0, "gzip"),
+    (b"7z\xbc\xaf\x27\x1c", 0, "7z"),
+    (b"Rar!\x1a\x07", 0, "rar"),
+    (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", 0, "ole"),   # legacy .doc/.xls/.ppt
+    (b"\x1a\x45\xdf\xa3", 0, "mkv"),
+    (b"ftyp", 4, "mp4"),
+]
+_OOXML_MARKERS = {"word/document.xml": "docx", "xl/workbook.xml": "xlsx", "ppt/presentation.xml": "pptx"}
+_TABULAR_EXTS = {".csv": "csv", ".tsv": "csv"}
+_BOM_UTF16 = (b"\xff\xfe", b"\xfe\xff")
+HEAD_BYTES = 8192
+
+
+def _read_head(path: Path, n: int = HEAD_BYTES) -> bytes:
+    with open(path, "rb") as handle:
+        return handle.read(n)
+
+
+def _looks_like_text(head: bytes) -> bool:
+    if head.startswith(_BOM_UTF16):
+        return True
+    if b"\x00" in head:
+        return False
+    sample = head
+    # The 8 KB cut may land mid-character; trim up to 3 trailing bytes before decoding.
+    for trim in range(0, 4):
+        try:
+            sample[: len(sample) - trim].decode("utf-8")
+            return True
+        except UnicodeDecodeError:
+            continue
+    # Not valid UTF-8: accept legacy 8-bit text (cp1252-style) if control chars are rare.
+    controls = sum(1 for b in head if b < 9 or (13 < b < 32))
+    return controls / max(len(head), 1) < 0.02
+
+
+def detect_type(path: Path) -> str:
+    """Detect a file's real type from its bytes (extension only breaks ties for text)."""
+    head = _read_head(path)
+    if not head:
+        return "empty"
+    if b"%PDF-" in head[:1024]:
+        return "pdf"
+    if head.startswith((b"PK\x03\x04", b"PK\x05\x06")):
+        try:
+            with zipfile.ZipFile(path) as archive:
+                names = set(archive.namelist())
+        except (zipfile.BadZipFile, OSError):
+            return "zip"
+        for marker, kind in _OOXML_MARKERS.items():
+            if marker in names:
+                return kind
+        return "zip"
+    if head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        return "wav"
+    for magic, offset, kind in _SIGNATURES:
+        if head[offset : offset + len(magic)] == magic:
+            return kind
+    if _looks_like_text(head):
+        return _TABULAR_EXTS.get(path.suffix.lower(), "txt")
+    return "unknown"
