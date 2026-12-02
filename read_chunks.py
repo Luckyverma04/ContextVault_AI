@@ -14,7 +14,7 @@ jsons = os.listdir("jsons")
 my_dict = []
 chunk_id = 0
 for json_file in jsons:
-    with open(f"jsons/{json_file}", "r") as f:
+    with open(f"jsons/{json_file}", "r", encoding="utf-8") as f:
 
         content = json.load(f)
     print(f"creating_embeddings for {json_file}")
