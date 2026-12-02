@@ -121,6 +121,21 @@ def append_records(index: Index, records: Sequence[dict], embeddings: np.ndarray
     return Index(records=list(index.records) + merged, embeddings=stacked)
 
 
+def filter_index(index: Index, source: str) -> Index:
+    """Keep only chunks whose title contains `source` (case-insensitive) or whose file_id starts
+    with it. Raises ValueError listing the available titles when nothing matches."""
+    needle = source.strip().lower()
+    keep = [
+        i for i, r in enumerate(index.records)
+        if needle and (needle in str(r.get("title", "")).lower() or str(r.get("file_id", "")).startswith(needle))
+    ]
+    if not keep:
+        titles = sorted({str(r.get("title", "")) for r in index.records})
+        shown = ", ".join(titles[:10]) + (" ..." if len(titles) > 10 else "")
+        raise ValueError(f"No indexed file matches '{source}'. Available: {shown or 'none'}")
+    return Index(records=[index.records[i] for i in keep], embeddings=index.embeddings[keep])
+
+
 def ingested_part(index: Index) -> Index:
     """Only the records created by `ingest` (they carry a file_id); legacy video records have none."""
     keep = [i for i, r in enumerate(index.records) if r.get("file_id")]
