@@ -14,7 +14,7 @@ from typing import Callable, Sequence
 import numpy as np
 
 from app.core.config import Settings
-from app.ingestion.models import Locator
+from app.ingestion.models import TIMED_KINDS, Locator
 from app.services import ollama
 from app.services.index_store import Index
 from app.services.retrieval import Hit, search
@@ -47,8 +47,9 @@ class Source:
 
     @property
     def location_label(self) -> str:
-        """Where the passage is: `00:05 - 00:10` for video, `p. 3` / `¶ 4` / `lines 1-9` for documents."""
-        if self.source_type == "video" or not self.locator_label:
+        """Where the passage is: `00:05 - 00:10` for audio/video, `p. 3` / `¶ 4` / `lines 1-9` /
+        `Sheet1 · rows 2–15` for documents and spreadsheets."""
+        if self.source_type in TIMED_KINDS or not self.locator_label:
             return f"{self.start_label} - {self.end_label}"
         return self.locator_label
 
@@ -112,7 +113,7 @@ def _to_source(ref: int, hit: Hit) -> Source:
     return Source(
         ref=ref, title=r["title"], number=r["number"], start=r["start"], end=r["end"], score=hit.score,
         source_type=source_type,
-        locator_label=Locator.from_dict(r.get("locator")).label if source_type != "video" else "",
+        locator_label=Locator.from_dict(r.get("locator")).label if source_type not in TIMED_KINDS else "",
         file_id=r.get("file_id", ""),
     )
 

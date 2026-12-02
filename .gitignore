@@ -1,4 +1,4 @@
-
+```gitignore
 # Python cache
 __pycache__/
 *.py[cod]
@@ -61,3 +61,19 @@ htmlcov/
 # Ingestion manifest (generated next to the index)
 *.manifest.json
 manifest.json
+
+# Transcript cache of uploaded audio/video
+cache/
+
+# Local backup and patch files
+ContextVault_AI-phase2b.zip
+phase2b.patch
+*.patch
+
+# Local ingestion test data
+backend/test_data/
+
+# Generated archives and backups
+*.zip
+*.bak
+```
