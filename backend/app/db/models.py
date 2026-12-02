@@ -1,0 +1,296 @@
+"""SQLAlchemy models: documents, chunks and chunk embeddings.
+
+`Chunk.to_record()` / `Chunk.from_record()` round-trip the exact chunk record dict the file
+backend uses (chunk_id, title, number, start, end, text and, for ingested files, chunk_key,
+file_id, root_file_id, source_type, locator), so retrieval code can stay backend-agnostic.
+`Document.to_dict()` / `from_dict()` mirror `FileNode.to_dict()` from the JSON manifest.
+
+Notes on the schema:
+* `chunks.id` is the database primary key. `chunks.chunk_id` stores the record's `chunk_id`
+  value as given (the file backend uses the row position); it is informational and not unique.
+* `root_file_id` has no foreign key: a root document is its own root, and a FK would force an
+  insert order for nested files. `file_id` and `parent_file_id` do have foreign keys.
+* `start` and `end` keep the record key names. `end` is an SQL reserved word; SQLAlchemy quotes
+  it automatically, but raw SQL needs `"end"`.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any, Optional
+
+from sqlalchemy import (
+    BigInteger,
+    CheckConstraint,
+    Computed,
+    DateTime,
+    Float,
+    ForeignKey,
+    Identity,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+    text as sql_text,
+)
+from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR
+from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
+from pgvector.sqlalchemy import Vector
+
+from app.db.base import Base
+from app.db.vectors import EMBEDDING_DIM, validate_embedding
+from app.ingestion.models import FileStatus
+
+# Full-text search configuration. "simple" does no stemming or stop-word removal, which keeps
+# search predictable for mixed-language content (transcripts, Hindi/English documents).
+FTS_CONFIG = "simple"
+
+_CHUNK_RECORD_CORE = ("chunk_id", "title", "number", "start", "end", "text")
+_CHUNK_RECORD_EXTENDED = ("chunk_key", "file_id", "root_file_id", "source_type", "locator")
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class Document(Base):
+    """One file known to the system (a root upload or an extracted child); mirrors `FileNode`."""
+
+    __tablename__ = "documents"
+
+    file_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    root_file_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    parent_file_id: Mapped[Optional[str]] = mapped_column(
+        String(64), ForeignKey("documents.file_id", ondelete="CASCADE"), nullable=True
+    )
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    source_path: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    source_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default=FileStatus.PENDING.value)
+    depth: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    chunk_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    error_code: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    warnings: Mapped[list] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=sql_text("'[]'::jsonb")
+    )
+    extra_metadata: Mapped[dict] = mapped_column(
+        "metadata", JSONB, nullable=False, default=dict, server_default=sql_text("'{}'::jsonb")
+    )
+    ingested_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now(), onupdate=_utcnow
+    )
+
+    chunks: Mapped[list["Chunk"]] = relationship(
+        back_populates="document", cascade="all, delete-orphan", passive_deletes=True
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ({})".format(", ".join(f"'{s.value}'" for s in FileStatus)), name="status_valid"
+        ),
+        CheckConstraint("depth >= 0", name="depth_nonnegative"),
+        CheckConstraint("size_bytes >= 0", name="size_nonnegative"),
+        CheckConstraint("chunk_count >= 0", name="chunk_count_nonnegative"),
+        Index("ix_documents_root_file_id", "root_file_id"),
+        Index("ix_documents_parent_file_id", "parent_file_id"),
+        Index("ix_documents_sha256", "sha256"),
+        Index("ix_documents_status", "status"),
+    )
+
+    # ---- manifest compatibility ---------------------------------------------------------
+    def to_dict(self) -> dict[str, Any]:
+        """Same keys and value types as `FileNode.to_dict()` (`ingested_at` is an ISO-8601 string)."""
+        ingested = self.ingested_at
+        return {
+            "file_id": self.file_id,
+            "root_file_id": self.root_file_id,
+            "name": self.name,
+            "source_path": self.source_path,
+            "source_type": self.source_type,
+            "size_bytes": self.size_bytes,
+            "sha256": self.sha256,
+            "status": self.status,
+            "parent_file_id": self.parent_file_id,
+            "depth": self.depth,
+            "chunk_count": self.chunk_count,
+            "error_code": self.error_code,
+            "error_message": self.error_message,
+            "warnings": list(self.warnings or []),
+            "ingested_at": ingested.replace(microsecond=0).isoformat() if ingested else None,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "Document":
+        """Build an (unattached) Document from a `FileNode.to_dict()` payload; unknown keys are ignored."""
+        status = FileStatus(data["status"]).value  # validates the value
+        ingested = data.get("ingested_at")
+        return cls(
+            file_id=data["file_id"],
+            root_file_id=data["root_file_id"],
+            parent_file_id=data.get("parent_file_id"),
+            name=data["name"],
+            source_path=data.get("source_path", ""),
+            source_type=data["source_type"],
+            size_bytes=int(data.get("size_bytes", 0)),
+            sha256=data["sha256"],
+            status=status,
+            depth=int(data.get("depth", 0)),
+            chunk_count=int(data.get("chunk_count", 0)),
+            error_code=data.get("error_code"),
+            error_message=data.get("error_message"),
+            warnings=list(data.get("warnings") or []),
+            ingested_at=datetime.fromisoformat(ingested) if ingested else _utcnow(),
+        )
+
+
+class Chunk(Base):
+    """A searchable passage. Column names match the chunk record keys."""
+
+    __tablename__ = "chunks"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=False), primary_key=True)
+    chunk_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    file_id: Mapped[Optional[str]] = mapped_column(
+        String(64), ForeignKey("documents.file_id", ondelete="CASCADE"), nullable=True
+    )
+    root_file_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    chunk_key: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    number: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    start: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    end: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    source_type: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    locator: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=sql_text("'{}'::jsonb")
+    )
+    extra_metadata: Mapped[dict] = mapped_column(
+        "metadata", JSONB, nullable=False, default=dict, server_default=sql_text("'{}'::jsonb")
+    )
+    # Generated from `text`; backs the GIN full-text index. Never written by the application.
+    text_search: Mapped[Any] = mapped_column(
+        TSVECTOR,
+        Computed(f"to_tsvector('{FTS_CONFIG}'::regconfig, text)", persisted=True),
+        nullable=True,
+        deferred=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+    document: Mapped[Optional[Document]] = relationship(back_populates="chunks")
+    embedding: Mapped[Optional["ChunkEmbedding"]] = relationship(
+        back_populates="chunk", cascade="all, delete-orphan", passive_deletes=True, uselist=False
+    )
+
+    __table_args__ = (
+        # Postgres allows many NULLs in a unique index, so legacy records (no chunk_key) are fine.
+        UniqueConstraint("chunk_key", name="uq_chunks_chunk_key"),
+        Index("ix_chunks_file_id", "file_id"),
+        Index("ix_chunks_root_file_id", "root_file_id"),
+        Index("ix_chunks_source_type", "source_type"),
+        Index("ix_chunks_text_search", "text_search", postgresql_using="gin"),
+        Index("ix_chunks_locator", "locator", postgresql_using="gin", postgresql_ops={"locator": "jsonb_path_ops"}),
+        Index(
+            "ix_chunks_metadata",
+            "metadata",
+            postgresql_using="gin",
+            postgresql_ops={"metadata": "jsonb_path_ops"},
+        ),
+    )
+
+    # ---- index-record compatibility -----------------------------------------------------
+    def to_record(self, chunk_id: Optional[int] = None) -> dict[str, Any]:
+        """The chunk record dict the file backend uses.
+
+        Legacy video records have six keys; records from `ingest` also carry chunk_key, file_id,
+        root_file_id, source_type and locator. The shape follows what this row holds, so a record
+        loaded with `from_record` converts back unchanged. `extra_metadata` is not part of the
+        record and is not emitted.
+        """
+        if chunk_id is None:
+            chunk_id = self.chunk_id if self.chunk_id is not None else self.id
+        record: dict[str, Any] = {
+            "chunk_id": chunk_id,
+            "title": self.title,
+            "number": self.number,
+            "start": self.start,
+            "end": self.end,
+            "text": self.text,
+        }
+        extended = bool(self.locator) or any(
+            getattr(self, key) is not None for key in ("chunk_key", "file_id", "root_file_id", "source_type")
+        )
+        if extended:
+            record.update(
+                {
+                    "chunk_key": self.chunk_key,
+                    "file_id": self.file_id,
+                    "root_file_id": self.root_file_id,
+                    "source_type": self.source_type,
+                    "locator": dict(self.locator or {}),
+                }
+            )
+        return record
+
+    @classmethod
+    def from_record(cls, record: dict[str, Any]) -> "Chunk":
+        """Build an (unattached) Chunk from an index record. Keys that are not part of the record
+        structure are kept in `extra_metadata` rather than dropped."""
+        known = set(_CHUNK_RECORD_CORE) | set(_CHUNK_RECORD_EXTENDED)
+        return cls(
+            chunk_id=record.get("chunk_id"),
+            title=record["title"],
+            number=str(record.get("number", "")),
+            start=float(record.get("start", 0.0)),
+            end=float(record.get("end", 0.0)),
+            text=record["text"],
+            chunk_key=record.get("chunk_key"),
+            file_id=record.get("file_id"),
+            root_file_id=record.get("root_file_id"),
+            source_type=record.get("source_type"),
+            locator=dict(record.get("locator") or {}),
+            extra_metadata={k: v for k, v in record.items() if k not in known},
+        )
+
+
+class ChunkEmbedding(Base):
+    """The vector for one chunk (one row per chunk). Always `EMBEDDING_DIM` (1024) dimensions."""
+
+    __tablename__ = "chunk_embeddings"
+
+    chunk_pk: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("chunks.id", ondelete="CASCADE"), primary_key=True, autoincrement=False
+    )
+    embedding: Mapped[Any] = mapped_column(Vector(EMBEDDING_DIM), nullable=False)
+    model: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+    chunk: Mapped[Chunk] = relationship(back_populates="embedding")
+
+    __table_args__ = (
+        # Cosine distance, matching the cosine similarity the file backend ranks by.
+        Index(
+            "ix_chunk_embeddings_embedding_hnsw",
+            "embedding",
+            postgresql_using="hnsw",
+            postgresql_ops={"embedding": "vector_cosine_ops"},
+            postgresql_with={"m": 16, "ef_construction": 64},
+        ),
+    )
+
+    @validates("embedding")
+    def _validate_embedding(self, _key: str, value: Any) -> list[float]:
+        return validate_embedding(value)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
@@ -20,6 +20,26 @@ def _env(name: str, default: str) -> str:
 
 def _env_path(name: str, default: Path) -> Path:
     return Path(_env(name, str(default))).expanduser()
+
+
+_TRUE = {"1", "true", "yes", "on"}
+_FALSE = {"0", "false", "no", "off"}
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    value = raw.strip().lower()
+    if value in _TRUE:
+        return True
+    if value in _FALSE:
+        return False
+    raise ValueError(f"{name} must be true or false, got {raw!r}.")
+
+
+# Where chunks and embeddings are stored. "file" (joblib index + JSON manifest) is the default.
+STORAGE_BACKENDS = ("file", "postgres")
 
 
 @dataclass(frozen=True)
@@ -62,15 +82,47 @@ class Settings:
     index_path: Path = REPO_ROOT / "index.joblib"
     # None = keep the manifest next to the index (index.joblib -> index.manifest.json)
     manifest_path: Optional[Path] = None
+    # Whisper transcripts of uploaded audio/video, one JSON per file content (named by SHA-256).
+    # None = `cache/transcripts` next to the index. Deliberately NOT the legacy `jsons/` folder:
+    # `embed` indexes every JSON there, which would index uploaded media twice.
+    transcript_cache_path: Optional[Path] = None
+
+    # Storage backend (Phase 3). "file" keeps the Joblib index + JSON manifest and is the default;
+    # "postgres" selects PostgreSQL + pgvector. `database_url` is a secret: it is excluded from repr.
+    storage_backend: str = "file"
+    database_url: Optional[str] = field(default=None, repr=False)
+    db_pool_size: int = 5            # 0 = no pooling (NullPool), e.g. behind an external pooler
+    db_max_overflow: int = 10
+    db_pool_timeout: float = 30.0    # seconds to wait for a free connection
+    db_pool_recycle: int = 1800      # seconds; recycle connections older than this
+    db_pool_pre_ping: bool = True    # test connections before use (Neon suspends idle compute)
+    db_connect_timeout: int = 10     # seconds to wait when opening a connection
+    db_echo: bool = False            # log every SQL statement (debugging only)
+
+    @property
+    def use_postgres(self) -> bool:
+        return self.storage_backend == "postgres"
 
     @property
     def manifest_file(self) -> Path:
         return self.manifest_path or self.index_path.with_suffix(".manifest.json")
 
+    @property
+    def transcript_cache_dir(self) -> Path:
+        return self.transcript_cache_path or (self.index_path.parent / "cache" / "transcripts")
+
 
 def get_settings() -> Settings:
     """Read settings from the environment (called fresh so tests can override it)."""
     language = os.getenv("WHISPER_LANGUAGE", "").strip() or None
+    storage_backend = _env("STORAGE_BACKEND", Settings.storage_backend).strip().lower()
+    if storage_backend not in STORAGE_BACKENDS:
+        raise ValueError(
+            f"STORAGE_BACKEND must be one of {', '.join(STORAGE_BACKENDS)}; got {storage_backend!r}."
+        )
+    database_url = os.getenv("DATABASE_URL", "").strip() or None
+    if storage_backend == "postgres" and not database_url:
+        raise ValueError("STORAGE_BACKEND=postgres requires DATABASE_URL to be set (see docs/DATABASE_SETUP.md).")
     return Settings(
         ollama_url=_env("OLLAMA_URL", Settings.ollama_url).rstrip("/"),
         embed_model=_env("EMBED_MODEL", Settings.embed_model),
@@ -91,9 +143,21 @@ def get_settings() -> Settings:
         max_file_bytes=int(_env("MAX_FILE_BYTES", str(Settings.max_file_bytes))),
         top_k=int(_env("TOP_K", str(Settings.top_k))),
         min_score=float(_env("MIN_SCORE", str(Settings.min_score))),
+        storage_backend=storage_backend,
+        database_url=database_url,
+        db_pool_size=int(_env("DB_POOL_SIZE", str(Settings.db_pool_size))),
+        db_max_overflow=int(_env("DB_MAX_OVERFLOW", str(Settings.db_max_overflow))),
+        db_pool_timeout=float(_env("DB_POOL_TIMEOUT", str(Settings.db_pool_timeout))),
+        db_pool_recycle=int(_env("DB_POOL_RECYCLE", str(Settings.db_pool_recycle))),
+        db_pool_pre_ping=_env_bool("DB_POOL_PRE_PING", Settings.db_pool_pre_ping),
+        db_connect_timeout=int(_env("DB_CONNECT_TIMEOUT", str(Settings.db_connect_timeout))),
+        db_echo=_env_bool("DB_ECHO", Settings.db_echo),
         videos_dir=_env_path("VIDEOS_DIR", Settings.videos_dir),
         audios_dir=_env_path("AUDIOS_DIR", Settings.audios_dir),
         transcripts_dir=_env_path("TRANSCRIPTS_DIR", Settings.transcripts_dir),
         index_path=_env_path("INDEX_PATH", Settings.index_path),
         manifest_path=Path(os.environ["MANIFEST_PATH"]).expanduser() if os.getenv("MANIFEST_PATH") else None,
+        transcript_cache_path=(
+            Path(os.environ["TRANSCRIPT_CACHE_DIR"]).expanduser() if os.getenv("TRANSCRIPT_CACHE_DIR") else None
+        ),
     )
