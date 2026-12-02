@@ -1,4 +1,4 @@
-
+```gitignore
 # Python cache
 __pycache__/
 *.py[cod]
@@ -62,5 +62,18 @@ htmlcov/
 *.manifest.json
 manifest.json
 
-# Transcript cache of uploaded audio/video (contains your recordings' text)
+# Transcript cache of uploaded audio/video
 cache/
+
+# Local backup and patch files
+ContextVault_AI-phase2b.zip
+phase2b.patch
+*.patch
+
+# Local ingestion test data
+backend/test_data/
+
+# Generated archives and backups
+*.zip
+*.bak
+```
