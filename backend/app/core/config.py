@@ -62,10 +62,18 @@ class Settings:
     index_path: Path = REPO_ROOT / "index.joblib"
     # None = keep the manifest next to the index (index.joblib -> index.manifest.json)
     manifest_path: Optional[Path] = None
+    # Whisper transcripts of uploaded audio/video, one JSON per file content (named by SHA-256).
+    # None = `cache/transcripts` next to the index. Deliberately NOT the legacy `jsons/` folder:
+    # `embed` indexes every JSON there, which would index uploaded media twice.
+    transcript_cache_path: Optional[Path] = None
 
     @property
     def manifest_file(self) -> Path:
         return self.manifest_path or self.index_path.with_suffix(".manifest.json")
+
+    @property
+    def transcript_cache_dir(self) -> Path:
+        return self.transcript_cache_path or (self.index_path.parent / "cache" / "transcripts")
 
 
 def get_settings() -> Settings:
@@ -96,4 +104,7 @@ def get_settings() -> Settings:
         transcripts_dir=_env_path("TRANSCRIPTS_DIR", Settings.transcripts_dir),
         index_path=_env_path("INDEX_PATH", Settings.index_path),
         manifest_path=Path(os.environ["MANIFEST_PATH"]).expanduser() if os.getenv("MANIFEST_PATH") else None,
+        transcript_cache_path=(
+            Path(os.environ["TRANSCRIPT_CACHE_DIR"]).expanduser() if os.getenv("TRANSCRIPT_CACHE_DIR") else None
+        ),
     )

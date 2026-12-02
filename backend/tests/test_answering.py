@@ -81,3 +81,14 @@ def test_model_with_no_citations_still_returns_retrieved_passages(settings):
         embed_query_fn=fake_embed_query, generate_fn=lambda p, s: "It increased.",
     )
     assert result.sources == [] and len(result.retrieved) >= 1
+
+
+def test_audio_and_spreadsheet_sources_get_the_right_location_labels():
+    from app.services.answering import _to_source
+
+    audio = {"title": "call.wav", "number": "call.wav", "start": 65.0, "end": 110.0, "source_type": "audio",
+             "locator": {"time_start": 65.0, "time_end": 110.0}}
+    sheet = {"title": "b.xlsx", "number": "b.xlsx", "start": 0.0, "end": 0.0, "source_type": "xlsx",
+             "locator": {"sheet": "Sheet1", "row_start": 2, "row_end": 15}}
+    assert _to_source(1, Hit(0.9, audio)).location_label == "01:05 - 01:50"
+    assert _to_source(1, Hit(0.9, sheet)).location_label == "Sheet1 · rows 2–15"

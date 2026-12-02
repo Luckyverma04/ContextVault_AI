@@ -62,3 +62,72 @@ def write_zip(path: Path, members: dict[str, bytes], compression=zipfile.ZIP_DEF
         for name, data in members.items():
             z.writestr(name, data)
     return path
+
+
+# ---- Phase 2B: spreadsheets and media --------------------------------------------------------
+def write_csv(path: Path, text: str, encoding: str = "utf-8") -> Path:
+    path.write_bytes(text.encode(encoding))
+    return path
+
+
+def write_xlsx(path: Path, sheets: dict, hidden=()) -> Path:
+    """`sheets` maps sheet name -> list of rows, or -> {"A3": value, ...} for exact cell placement."""
+    import openpyxl
+
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    for name, content in sheets.items():
+        ws = wb.create_sheet(name)
+        if isinstance(content, dict):
+            for ref, value in content.items():
+                ws[ref] = value
+        else:
+            for row in content:
+                ws.append(row)
+        if name in hidden:
+            ws.sheet_state = "hidden"
+    wb.save(str(path))
+    return path
+
+
+def add_cached_formula_values(path: Path, sheet_xml: str, values: list[str]) -> Path:
+    """openpyxl writes formulas without a calculated value (`<f>..</f><v></v>`), like a workbook that
+    was never opened in Excel. This fills the `<v>` of each formula, in order, to mimic one that was."""
+    import re
+
+    with zipfile.ZipFile(path) as z:
+        members = {n: z.read(n) for n in z.namelist()}
+    it = iter(values)
+    members[sheet_xml] = re.sub(
+        rb"(<f>[^<]*</f>)<v></v>", lambda m: m.group(1) + b"<v>" + next(it).encode() + b"</v>", members[sheet_xml]
+    )
+    return write_zip(path, members)
+
+
+def write_wav(path: Path, seconds: float = 1.0, frequency: int = 440) -> Path:
+    """A real, valid mono 16-bit WAV (a sine tone)."""
+    import math
+    import struct
+    import wave
+
+    rate = 8000
+    frames = b"".join(
+        struct.pack("<h", int(12000 * math.sin(2 * math.pi * frequency * i / rate))) for i in range(int(rate * seconds))
+    )
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(frames)
+    return path
+
+
+def write_fake_mp3(path: Path, salt: str = "") -> Path:
+    """Bytes that are detected as MP3 (ID3 header); `salt` makes the content (and SHA-256) unique."""
+    path.write_bytes(b"ID3\x03\x00\x00\x00\x00\x00\x00" + b"\xff\xfb\x90\x00" * 64 + salt.encode())
+    return path
+
+
+def write_fake_mp4(path: Path, salt: str = "") -> Path:
+    path.write_bytes(b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2" + b"\x01" * 200 + salt.encode())
+    return path

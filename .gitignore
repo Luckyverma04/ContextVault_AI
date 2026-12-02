@@ -61,3 +61,6 @@ htmlcov/
 # Ingestion manifest (generated next to the index)
 *.manifest.json
 manifest.json
+
+# Transcript cache of uploaded audio/video (contains your recordings' text)
+cache/

@@ -1,5 +1,7 @@
 """Ingest files: detect -> safety checks -> dedupe -> extract -> chunk -> embed -> merge.
 
+Supported: TXT, PDF (text), DOCX (text), CSV, XLSX, MP3/WAV audio and MP4/MOV/MKV/WEBM video.
+
 Rules (approved architecture):
   * New files are MERGED into the existing index; nothing is replaced because of its filename.
   * Identity is `file_id` / `root_file_id`; SHA-256 is used only to spot identical content.
@@ -18,10 +20,10 @@ import numpy as np
 from app.core.config import Settings
 from app.ingestion.chunker import chunk_units
 from app.ingestion.detect import detect_type
-from app.ingestion.extractors import get_extractor
+from app.ingestion.extractors import ExtractionContext, get_extractor, run_extractor
 from app.ingestion.manifest import Manifest
 from app.ingestion.models import (
-    Chunk, ErrorCode, FileNode, FileStatus, IngestionError, new_file_id,
+    Chunk, ErrorCode, FileNode, FileStatus, IngestionError, new_file_id, record_kind,
 )
 from app.ingestion.safety import SafetyLimits, check_file_size, sha256_file
 from app.services import index_store
@@ -40,7 +42,17 @@ def display_name(name: str) -> str:
     return _CONTROL_CHARS.sub("", name).strip() or "file"
 
 
-_EXT_HINT = {".txt": "txt", ".md": "txt", ".pdf": "pdf", ".docx": "docx"}
+_EXT_HINT = {
+    ".txt": "txt", ".md": "txt", ".pdf": "pdf", ".docx": "docx",
+    ".csv": "csv", ".tsv": "csv", ".xlsx": "xlsx",
+    ".mp3": "mp3", ".wav": "wav", ".mp4": "mp4", ".mov": "mov", ".mkv": "mkv", ".webm": "webm",
+}
+
+SUPPORTED_SUMMARY = "TXT, PDF (text), DOCX (text), CSV, XLSX, MP3/WAV audio, MP4/MOV/MKV/WEBM video"
+
+_UNSUPPORTED_DETAIL = {
+    "ole": "This is a legacy Office file (.doc/.xls/.ppt) or a password-protected workbook; re-save it as .docx/.xlsx without a password.",
+}
 
 
 @dataclass
@@ -137,9 +149,10 @@ def ingest_file(
 
     extractor = get_extractor(source_type)
     if extractor is None:
+        detail = _UNSUPPORTED_DETAIL.get(source_type, "")
         return fail(IngestionError(
             ErrorCode.UNSUPPORTED_TYPE,
-            f"Unsupported file type '{source_type}'. Supported now: TXT, PDF (text), DOCX (text).",
+            f"Unsupported file type '{source_type}'. Supported now: {SUPPORTED_SUMMARY}." + (f" {detail}" if detail else ""),
         ), FileStatus.SKIPPED)
 
     warnings: list[str] = []
@@ -148,13 +161,17 @@ def ingest_file(
         warnings.append(f"Extension '{path.suffix}' does not match the content; treated as {source_type}.")
 
     try:
-        result = extractor(path, limits)
+        result = run_extractor(source_type, path, limits, ExtractionContext(settings=settings, sha256=sha))
         warnings.extend(result.warnings)
-        pieces = chunk_units(result.units, settings.chunk_target_chars, settings.chunk_overlap_chars)
+        if result.chunks is not None:  # the extractor chose its own boundaries (rows, timestamps)
+            pieces = result.chunks
+        else:
+            pieces = chunk_units(result.units, settings.chunk_target_chars, settings.chunk_overlap_chars)
         if not pieces:
             raise IngestionError(ErrorCode.EMPTY_CONTENT, "No text to index.")
+        kind = record_kind(source_type)
         chunks = [
-            Chunk(file_id=file_id, root_file_id=file_id, source_type=source_type, title=display_name(path.name),
+            Chunk(file_id=file_id, root_file_id=file_id, source_type=kind, title=display_name(path.name),
                   text=text, locator=locator, ordinal=i)
             for i, (text, locator) in enumerate(pieces)
         ]

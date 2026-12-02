@@ -1,7 +1,8 @@
 """Content-based file type detection. Magic bytes win over the file extension.
 
-Returns a short type name: pdf, docx, xlsx, pptx, zip, txt, csv, png, jpeg, ..., or `unknown`.
-Types that Phase 2A cannot extract are still *detected* so users get a precise message.
+Returns a short type name: pdf, docx, xlsx, pptx, zip, txt, csv, mp3, wav, mp4, mov, mkv, webm,
+png, jpeg, ..., or `unknown`. Types that cannot be extracted yet are still *detected* so users get
+a precise message.
 """
 from __future__ import annotations
 
@@ -17,11 +18,13 @@ _SIGNATURES: list[tuple[bytes, int, str]] = [
     (b"\xff\xfb", 0, "mp3"),
     (b"\xff\xf3", 0, "mp3"),
     (b"\xff\xf2", 0, "mp3"),
+    (b"\xff\xe3", 0, "mp3"),
+    (b"\xff\xfa", 0, "mp3"),
     (b"\x1f\x8b", 0, "gzip"),
     (b"7z\xbc\xaf\x27\x1c", 0, "7z"),
     (b"Rar!\x1a\x07", 0, "rar"),
     (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", 0, "ole"),   # legacy .doc/.xls/.ppt
-    (b"\x1a\x45\xdf\xa3", 0, "mkv"),
+    (b"ftypqt  ", 4, "mov"),
     (b"ftyp", 4, "mp4"),
 ]
 _OOXML_MARKERS = {"word/document.xml": "docx", "xl/workbook.xml": "xlsx", "ppt/presentation.xml": "pptx"}
@@ -72,6 +75,8 @@ def detect_type(path: Path) -> str:
         return "zip"
     if head[:4] == b"RIFF" and head[8:12] == b"WAVE":
         return "wav"
+    if head[:4] == b"\x1a\x45\xdf\xa3":  # EBML container: Matroska or WebM (the DocType says which)
+        return "webm" if b"webm" in head[:64] else "mkv"
     for magic, offset, kind in _SIGNATURES:
         if head[offset : offset + len(magic)] == magic:
             return kind
