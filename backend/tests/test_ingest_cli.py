@@ -136,6 +136,33 @@ def test_mixed_ask_prints_timestamps_for_video_and_pages_for_documents(monkeypat
     assert "video_05 · 00:00 - 00:05" in out and "invoices.pdf · p. 1" in out
 
 
+def test_ask_source_limits_search_to_one_file(monkeypatch, settings, tmp_path, capsys):
+    setup_cli(monkeypatch, settings)
+    save_transcript(Transcript("video_05", "05", [
+        {"start": 0, "end": 5, "text": "projects discussed in the planning meeting"}], ""), settings.transcripts_dir)
+    assert cli.main(["embed"]) == 0
+    pdf = write_pdf(tmp_path / "Resume.pdf", ["projects built: StayNearEV and Mergx"])
+    assert cli.main(["ingest", str(pdf)]) == 0
+    capsys.readouterr()
+    patch_answers(monkeypatch, "Projects [1].")
+    assert cli.main(["ask", "projects", "--source", "resume"]) == 0
+    out = capsys.readouterr().out
+    assert "Resume.pdf" in out and "video_05" not in out
+    from app.services.index_store import filter_index
+    full = load_index(settings.index_path)
+    assert len(full) == 2 and len(filter_index(full, "RESUME")) == 1  # case-insensitive; full index untouched
+
+
+def test_ask_source_with_no_match_lists_available_files(monkeypatch, settings, tmp_path, capsys):
+    setup_cli(monkeypatch, settings)
+    pdf = write_pdf(tmp_path / "Resume.pdf", ["hello"])
+    assert cli.main(["ingest", str(pdf)]) == 0
+    capsys.readouterr()
+    assert cli.main(["ask", "x", "--source", "invoice"]) == 1
+    err = capsys.readouterr().err
+    assert "No indexed file matches 'invoice'" in err and "Resume.pdf" in err
+
+
 def test_legacy_commands_still_registered():
     parser = cli.build_parser()
     for cmd in (["extract"], ["transcribe"], ["embed"], ["ask", "q"], ["ingest", "f.txt"]):

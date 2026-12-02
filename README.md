@@ -139,6 +139,7 @@ python -m app.cli ingest handbook.docx --chunk-chars 800 --chunk-overlap 100
 - **Merge, never replace.** Each file gets a random `file_id`; a file with the same name but different content is added alongside the old one. Identical content (SHA-256) is reported as `duplicate` and not indexed twice.
 - **Type detection uses file contents**, not the extension, so a PDF renamed to `.txt` is still handled as a PDF (with a warning).
 - **Safety limits** (each overridable in `.env`): single file 512 MB (`MAX_FILE_BYTES`), at most 200 files per folder or archive (`MAX_FILES_PER_ROOT`), 2 GB expanded size (`MAX_EXPANDED_BYTES`), 100:1 compression ratio (`MAX_COMPRESSION_RATIO`), nesting depth 3 (`MAX_NESTING_DEPTH`). DOCX files are checked as ZIP containers before they are opened.
+- **Search one file only:** `python -m app.cli ask "what projects are listed?" --source resume` searches only files whose name contains `resume` (case-insensitive). Without `--source`, everything in the index is searched.
 - **Citations** show the location in the file: `p. 3`, `pp. 3-4`, `¶ 12` or `lines 40-52` instead of a timestamp.
 - **Chunking** is by characters: `CHUNK_TARGET_CHARS` (default 1200) and `CHUNK_OVERLAP_CHARS` (default 150).
 - **Manifest.** Every file's status (`indexed`, `failed`, `skipped`) and error reason is recorded in `index.manifest.json`, next to the index (set `MANIFEST_PATH` to move it).

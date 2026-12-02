@@ -104,6 +104,8 @@ def cmd_ask(args, settings) -> int:
         print("Please enter a question.", file=sys.stderr)
         return 2
     index = index_store.load_index(settings.index_path)
+    if args.source:
+        index = index_store.filter_index(index, args.source)
     _print_result(answer_question(question, index, settings))
     return 0
 
@@ -130,6 +132,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("question", nargs="*", help="your question (prompted if omitted)")
     p.add_argument("--top-k", type=int, help="number of chunks to retrieve")
     p.add_argument("--min-score", type=float, help="minimum cosine similarity (0-1)")
+    p.add_argument("--source", help="search only this file (part of its name, e.g. --source resume)")
     p.set_defaults(func=cmd_ask)
     return parser
 
