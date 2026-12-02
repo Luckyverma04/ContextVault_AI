@@ -7,9 +7,10 @@ Run from the `backend/` folder:
     python -m app.cli embed        # transcripts -> searchable index
     python -m app.cli ask "where is the pricing plan explained?"
 
-Documents (TXT, PDF text, DOCX text) go through a separate command and share the same index:
+Uploaded files (TXT, PDF text, DOCX text, CSV, XLSX, MP3/WAV audio, MP4/MOV/MKV/WEBM video) go
+through a separate command and share the same index:
 
-    python -m app.cli ingest report.pdf notes.txt some_folder/
+    python -m app.cli ingest report.pdf sales.xlsx standup.mp3 some_folder/
 """
 from __future__ import annotations
 
@@ -122,7 +123,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("embed", help="chunk transcripts and build the search index").set_defaults(func=cmd_embed)
 
-    p = sub.add_parser("ingest", help="add documents (TXT, PDF, DOCX) to the search index")
+    p = sub.add_parser("ingest", help="add files (documents, CSV/XLSX, audio, video) to the search index")
     p.add_argument("paths", nargs="+", type=Path, help="files or folders to ingest")
     p.add_argument("--chunk-chars", type=int, help="target characters per chunk")
     p.add_argument("--chunk-overlap", type=int, help="overlap characters between chunks")

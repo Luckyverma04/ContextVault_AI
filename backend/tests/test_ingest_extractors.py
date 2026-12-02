@@ -15,9 +15,9 @@ def code_of(fn, *args):
     return info.value.code
 
 
-def test_registry_has_phase_2a_types_only():
-    assert supported_types() == ["docx", "pdf", "txt"]
-    assert get_extractor("png") is None and get_extractor("xlsx") is None
+def test_registry_has_phase_2a_and_2b_types():
+    assert supported_types() == ["csv", "docx", "mkv", "mov", "mp3", "mp4", "pdf", "txt", "wav", "webm", "xlsx"]
+    assert get_extractor("png") is None and get_extractor("pptx") is None and get_extractor("zip") is None
 
 
 # ---- TXT -----------------------------------------------------------------------------------

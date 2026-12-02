@@ -30,6 +30,11 @@ def test_content_beats_extension(tmp_path):
     ("a.mp3", b"ID3\x04\x00" + b"\x00" * 20, "mp3"),
     ("a.wav", b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 20, "wav"),
     ("a.mp4", b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 20, "mp4"),
+    ("a.mov", b"\x00\x00\x00\x14ftypqt  " + b"\x00" * 20, "mov"),
+    ("a.mkv", b"\x1a\x45\xdf\xa3\x93\x42\x82\x88matroska" + b"\x00" * 20, "mkv"),
+    ("a.webm", b"\x1a\x45\xdf\xa3\x93\x42\x82\x88webm" + b"\x00" * 20, "webm"),
+    ("b.mp3", b"\xff\xfb\x90\x00" + b"\x00" * 20, "mp3"),
+    ("c.mp3", b"\xff\xe3\x18\xc4" + b"\x00" * 20, "mp3"),
     ("a.doc", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 20, "ole"),
     ("a.gz", b"\x1f\x8b\x08" + b"\x00" * 20, "gzip"),
 ])
@@ -55,3 +60,9 @@ def test_unknown_and_empty(tmp_path):
 
 def test_truncated_zip_is_still_a_zip_type(tmp_path):
     assert detect_type(put(tmp_path, "t.docx", b"PK\x03\x04garbage")) == "zip"
+
+
+def test_content_beats_extension_for_media_and_spreadsheets(tmp_path):
+    assert detect_type(put(tmp_path, "song.txt", b"ID3\x04\x00" + b"\x00" * 20)) == "mp3"
+    assert detect_type(put(tmp_path, "data.csv", b"\x00\x00\x00\x18ftypisom" + b"\x00" * 20)) == "mp4"
+    assert detect_type(put(tmp_path, "t.tsv", b"a\tb\n1\t2\n")) == "csv"

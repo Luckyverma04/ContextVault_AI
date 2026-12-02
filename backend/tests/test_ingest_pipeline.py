@@ -116,9 +116,9 @@ def test_same_file_twice_in_one_run_is_indexed_once(tmp_path, settings):
 def test_unsupported_type_is_skipped_and_explained(tmp_path, settings):
     png = tmp_path / "pic.png"
     png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 50)
-    csv = tmp_path / "t.csv"
-    csv.write_text("a,b\n1,2\n", encoding="utf-8")
-    report = run(settings, png, csv)
+    gif = tmp_path / "anim.gif"
+    gif.write_bytes(b"GIF89a" + b"\x00" * 50)
+    report = run(settings, png, gif)
     assert [o.status for o in report.outcomes] == [FileStatus.SKIPPED, FileStatus.SKIPPED]
     assert report.outcomes[0].error_code == ErrorCode.UNSUPPORTED_TYPE and "png" in report.outcomes[0].message
     assert not report.has_failures and not settings.index_path.exists()
