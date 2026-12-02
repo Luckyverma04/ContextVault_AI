@@ -41,15 +41,15 @@
 **Indexing (once per batch of videos)**
 
 1. **FFmpeg** extracts the audio track from each video.
-2. **Whisper** transcribes the audio into timestamped segments.
-3. Each segment is saved as a chunk with its video title, number, start time and end time.
-4. **BGE-M3** (served by Ollama) turns every chunk into an embedding, and all embeddings are stored in `embeddings.joblib`.
+2. **Whisper** transcribes the audio into timestamped segments, saved per video as JSON.
+3. Short segments are merged into overlapping ~45 second windows, each keeping its real start and end time.
+4. **BGE-M3** (served by Ollama) turns every window into an embedding, and the index is saved locally.
 
 **Querying (every question)**
 
 1. Your question is embedded with the same BGE-M3 model.
-2. Cosine similarity finds the 5 most relevant chunks.
-3. **Llama 3.2** (served by Ollama) answers using *only* those chunks, naming the video and the start and end timestamps to watch.
+2. Cosine similarity finds the 5 most relevant chunks, and anything below a similarity threshold is dropped.
+3. **Llama 3.2** (served by Ollama) answers using *only* those chunks. The video name and timestamps to watch are attached from your index, not written by the model.
 
 ---
 
@@ -58,7 +58,7 @@
 - **Timestamped answers:** every answer points to a video and the moment the topic is discussed.
 - **Grounded responses:** the prompt restricts the model to the retrieved chunks, tells it not to invent content, and tells it to say so when a question is unrelated or only partly covered.
 - **100% local:** Whisper, BGE-M3 and Llama 3.2 all run on your machine through Ollama.
-- **Multilingual transcription:** Whisper transcribes spoken Hindi and translates it to English (configurable in `create_chunks.py`).
+- **Multilingual transcription:** Whisper auto-detects the spoken language, and can translate to English (for example Hindi to English) through `.env` settings.
 - **Semantic search:** finds relevant moments by meaning, not just by keyword match.
 
 ---
@@ -71,7 +71,7 @@
 | Speech-to-text | OpenAI Whisper (`medium` model) |
 | Embeddings | BGE-M3 via Ollama |
 | Answer generation | Llama 3.2 via Ollama |
-| Retrieval | pandas, NumPy, scikit-learn (cosine similarity), joblib |
+| Retrieval | NumPy (cosine similarity), joblib |
 | Language | Python |
 
 ---
@@ -80,7 +80,7 @@
 
 ### Prerequisites
 
-- Python 3.9+
+- Python 3.10+
 - [FFmpeg](https://ffmpeg.org/download.html) available on your `PATH`
 - [Ollama](https://ollama.com/download) installed and running (default `http://localhost:11434`)
 
@@ -88,13 +88,16 @@
 
 ```bash
 git clone https://github.com/Luckyverma04/ContextVault_AI.git
-cd ContextVault_AI
+cd ContextVault_AI/backend
 
 python -m venv venv
 source venv/bin/activate        # Windows: venv\Scripts\activate
 
-pip install openai-whisper pandas numpy scikit-learn requests joblib
+pip install -r requirements.txt            # enough to embed and search existing transcripts
+pip install -r requirements-whisper.txt    # only needed to transcribe your own videos (heavy)
 ```
+
+Optional: copy `.env.example` to `.env` in the repo root to change models, paths or thresholds.
 
 ### Pull the models
 
@@ -107,27 +110,30 @@ ollama pull llama3.2
 
 ## Usage
 
-Run the scripts in this order:
+Run these from the `backend/` folder:
 
 | Step | Command | What it does |
 |---|---|---|
-| 1 | `python process_video.py` | Extracts MP3 audio from every file in `videos/` into `audios/` |
-| 2 | `python create_chunks.py` | Transcribes each MP3 with Whisper and writes timestamped chunks to `jsons/` |
-| 3 | `python read_chunks.py` | Embeds every chunk with BGE-M3 and saves `embeddings.joblib` |
-| 4 | `python process_incoming.py` | Asks for your question, retrieves the top 5 chunks, and prints Llama 3.2's answer |
+| 1 | `python -m app.cli extract` | Extracts 16 kHz mono MP3 audio from every video in `videos/` into `audios/` |
+| 2 | `python -m app.cli transcribe` | Transcribes each MP3 with Whisper and writes timestamped transcripts to `jsons/` (existing ones are skipped; add `--force` to redo) |
+| 3 | `python -m app.cli embed` | Merges segments into ~45 s windows, embeds them with BGE-M3, and saves `index.joblib` |
+| 4 | `python -m app.cli ask "your question"` | Retrieves the best chunks and prints a grounded answer with sources |
 
-**Before step 1**
+**Try it without any videos.** The repository already includes sample transcripts in `jsons/`, so you can run only steps 3 and 4.
 
-- Create the two working folders: `mkdir videos audios`
-- Name your videos `video_<number>.<ext>`, for example `video_01.mp4`. The scripts read the number from the filename.
+**Sources are never made up.** The model only cites numbered excerpts like `[2]`. The video name and timestamps shown under *Sources* are looked up from your index, and citations to excerpts that were not retrieved are removed. If nothing in your data is similar enough to the question, you get a "couldn't find anything" answer and the LLM is not called at all.
 
-**Try it without any videos**
+**Tuning.** Use `--top-k` and `--min-score` on `ask`, or the matching variables in `.env` (see `.env.example`). The default `MIN_SCORE` is a starting point; tune it on your own content.
 
-The repository already includes sample transcripts in `jsons/`. You can skip steps 1 and 2 and run only steps 3 and 4.
+**Original scripts.** The prototype scripts are preserved in `legacy/` (run them from the repo root).
 
-**Output files**
+**Tests.**
 
-`process_incoming.py` also writes the full prompt to `prompt.txt` and the answer to `response.txt`. Both are git-ignored.
+```bash
+cd backend
+pip install -r requirements-dev.txt
+python -m pytest
+```
 
 ---
 
@@ -158,28 +164,36 @@ Each file in `jsons/` holds the transcript for one video:
 
 ```
 ContextVault_AI/
-├── process_video.py       # video -> audio (FFmpeg)
-├── create_chunks.py       # audio -> timestamped chunks (Whisper)
-├── read_chunks.py         # chunks -> embeddings.joblib (BGE-M3)
-├── process_incoming.py    # question -> retrieval -> answer (Llama 3.2)
-├── jsons/                 # sample transcripts (one JSON per video)
-├── unused/                # early experiments
-└── .gitignore
+├── backend/
+│   ├── app/
+│   │   ├── cli.py                 # extract / transcribe / embed / ask
+│   │   ├── core/                  # config (env-based) and logging
+│   │   └── services/
+│   │       ├── audio.py           # FFmpeg extraction
+│   │       ├── transcription.py   # Whisper (lazy-loaded)
+│   │       ├── transcripts.py     # read/write transcript JSON
+│   │       ├── chunking.py        # merge segments into overlapping windows
+│   │       ├── ollama.py          # embeddings + generation client
+│   │       ├── index_store.py     # build / save / load the index
+│   │       ├── retrieval.py       # cosine similarity + threshold
+│   │       └── answering.py       # grounded prompt + validated sources
+│   ├── tests/
+│   └── requirements*.txt
+├── legacy/                        # original prototype scripts (unchanged)
+├── jsons/                         # sample transcripts (one JSON per video)
+├── docs/images/
+├── .env.example
+└── .github/workflows/ci.yml
 ```
-
-The layout will change as the project grows into a full-stack app. See the roadmap below.
 
 ---
 
 ## Known limitations
 
-These are known and are the first things the roadmap addresses:
-
-- Chunks are raw Whisper segments (a few seconds each), which is often too little context for good retrieval.
-- The top 5 chunks are always sent to the model, even when nothing is relevant. There is no similarity threshold yet.
-- Model names, the Ollama URL and the Whisper language are hardcoded.
-- The scripts run top to bottom with no reusable functions, tests or error handling.
-- It is command-line only and supports a single user and video content only.
+- Single user, local files only, and video content only (more formats and multi-user support are on the roadmap).
+- The index is a local `joblib` file, which is fine for a prototype but does not scale. PostgreSQL + pgvector replaces it in Phase 3.
+- Whisper and Ollama quality depend on your hardware and models; the `MIN_SCORE` threshold needs tuning on real content.
+- It is command-line only for now.
 
 ---
 
@@ -193,7 +207,7 @@ ContextVault is being turned into a multi-user knowledge platform where every us
 
 Each phase will land as its own reviewed pull request:
 
-- [ ] **Phase 1:** clean up and refactor the existing pipeline, add configuration, tests and docs
+- [x] **Phase 1:** clean up and refactor the existing pipeline, add configuration, tests and docs
 - [ ] **Phase 2:** multi-format ingestion (video, audio, PDF, DOCX, TXT, CSV, XLSX)
 - [ ] **Phase 3:** PostgreSQL + pgvector storage with migrations
 - [ ] **Phase 4:** JWT authentication and strict per-user isolation

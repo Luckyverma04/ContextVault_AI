@@ -1,0 +1,5 @@
+# Core runtime (enough to embed, search and answer from existing transcripts)
+requests>=2.31
+numpy>=1.24
+joblib>=1.3
+python-dotenv>=1.0
