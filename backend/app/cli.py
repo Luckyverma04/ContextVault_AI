@@ -6,15 +6,23 @@ Run from the `backend/` folder:
     python -m app.cli transcribe   # audio  -> transcripts (jsons/)
     python -m app.cli embed        # transcripts -> searchable index
     python -m app.cli ask "where is the pricing plan explained?"
+
+Documents (TXT, PDF text, DOCX text) go through a separate command and share the same index:
+
+    python -m app.cli ingest report.pdf notes.txt some_folder/
 """
 from __future__ import annotations
 
 import argparse
 import dataclasses
 import sys
+from pathlib import Path
 
 from app.core.config import get_settings
 from app.core.logging import setup_logging
+from app.ingestion import pipeline as ingest_pipeline
+from app.ingestion.manifest import ManifestError
+from app.ingestion.models import FileStatus, IngestionError
 from app.services import audio, index_store, ollama, transcription, transcripts
 from app.services.answering import AnswerResult, answer_question
 from app.services.audio import AudioExtractionError
@@ -26,11 +34,11 @@ def _print_result(result: AnswerResult) -> None:
     if result.sources:
         print("Sources:")
         for s in result.sources:
-            print(f"  [{s.ref}] {s.title} · {s.start_label} - {s.end_label}  (match {s.score:.2f})")
+            print(f"  [{s.ref}] {s.title} · {s.location_label}  (match {s.score:.2f})")
     elif result.grounded and result.retrieved:
         print("Most relevant passages (the answer did not cite any):")
         for s in result.retrieved:
-            print(f"  [{s.ref}] {s.title} · {s.start_label} - {s.end_label}  (match {s.score:.2f})")
+            print(f"  [{s.ref}] {s.title} · {s.location_label}  (match {s.score:.2f})")
 
 
 def cmd_extract(args, settings) -> int:
@@ -47,10 +55,40 @@ def cmd_transcribe(args, settings) -> int:
 
 def cmd_embed(args, settings) -> int:
     items = transcripts.load_transcripts(settings.transcripts_dir)
+    # `embed` rebuilds the VIDEO part of the index. Documents added with `ingest` are kept.
+    # They are read first so a problem with the existing index shows up before the slow embedding.
+    kept = index_store.ingested_part(index_store.load_index(settings.index_path)) \
+        if settings.index_path.is_file() else index_store.empty_index()
     index = index_store.build_index(items, settings, ollama.embed_texts)
+    if len(kept):
+        index = index_store.append_records(index, kept.records, kept.embeddings)
     index_store.save_index(index, settings.index_path)
-    print(f"Indexed {len(index)} chunks from {len(items)} videos -> {settings.index_path}")
+    print(f"Indexed {len(index) - len(kept)} chunks from {len(items)} videos -> {settings.index_path}")
+    if len(kept):
+        print(f"Kept {len(kept)} chunk(s) from ingested documents.")
     return 0
+
+
+def cmd_ingest(args, settings) -> int:
+    overrides = {}
+    if args.chunk_chars is not None:
+        overrides["chunk_target_chars"] = args.chunk_chars
+    if args.chunk_overlap is not None:
+        overrides["chunk_overlap_chars"] = args.chunk_overlap
+    settings = dataclasses.replace(settings, **overrides)
+
+    report = ingest_pipeline.ingest_paths(args.paths, settings, ollama.embed_texts)
+    for o in report.outcomes:
+        detail = f"{o.chunks} chunk(s)" if o.status == FileStatus.INDEXED else o.message
+        print(f"  [{o.status.value:9}] {ingest_pipeline.display_name(o.path.name)}  {detail}")
+        for w in o.warnings:
+            print(f"              warning: {w}")
+    print(
+        f"Indexed {report.count(FileStatus.INDEXED)} file(s) ({report.total_chunks} chunks); "
+        f"{report.count(FileStatus.DUPLICATE)} duplicate, {report.count(FileStatus.SKIPPED)} skipped, "
+        f"{report.count(FileStatus.FAILED)} failed."
+    )
+    return 1 if report.has_failures else 0
 
 
 def cmd_ask(args, settings) -> int:
@@ -82,6 +120,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("embed", help="chunk transcripts and build the search index").set_defaults(func=cmd_embed)
 
+    p = sub.add_parser("ingest", help="add documents (TXT, PDF, DOCX) to the search index")
+    p.add_argument("paths", nargs="+", type=Path, help="files or folders to ingest")
+    p.add_argument("--chunk-chars", type=int, help="target characters per chunk")
+    p.add_argument("--chunk-overlap", type=int, help="overlap characters between chunks")
+    p.set_defaults(func=cmd_ingest)
+
     p = sub.add_parser("ask", help="ask a question")
     p.add_argument("question", nargs="*", help="your question (prompted if omitted)")
     p.add_argument("--top-k", type=int, help="number of chunks to retrieve")
@@ -95,7 +139,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args, get_settings())
-    except (OllamaError, AudioExtractionError, FileNotFoundError, RuntimeError, ValueError) as exc:
+    except (OllamaError, AudioExtractionError, IngestionError, ManifestError, FileNotFoundError, RuntimeError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 

@@ -118,12 +118,32 @@ Run these from the `backend/` folder:
 | 2 | `python -m app.cli transcribe` | Transcribes each MP3 with Whisper and writes timestamped transcripts to `jsons/` (existing ones are skipped; add `--force` to redo) |
 | 3 | `python -m app.cli embed` | Merges segments into ~45 s windows, embeds them with BGE-M3, and saves `index.joblib` |
 | 4 | `python -m app.cli ask "your question"` | Retrieves the best chunks and prints a grounded answer with sources |
+| + | `python -m app.cli ingest FILE_OR_FOLDER...` | Adds documents (TXT, PDF text, DOCX text) to the same index; see [Document ingestion](#document-ingestion) |
 
 **Try it without any videos.** The repository already includes sample transcripts in `jsons/`, so you can run only steps 3 and 4.
 
 **Sources are never made up.** The model only cites numbered excerpts like `[2]`. The video name and timestamps shown under *Sources* are looked up from your index, and citations to excerpts that were not retrieved are removed. If nothing in your data is similar enough to the question, you get a "couldn't find anything" answer and the LLM is not called at all.
 
 **Tuning.** Use `--top-k` and `--min-score` on `ask`, or the matching variables in `.env` (see `.env.example`). The default `MIN_SCORE` is a starting point; tune it on your own content.
+
+### Document ingestion
+
+`ingest` adds documents to the same index the video pipeline uses, so one `ask` searches both.
+
+```bash
+python -m app.cli ingest report.pdf notes.txt contracts/      # files and/or folders
+python -m app.cli ingest handbook.docx --chunk-chars 800 --chunk-overlap 100
+```
+
+- **Supported now:** TXT (UTF-8/UTF-16/legacy 8-bit), PDF with a text layer, DOCX (paragraphs, headings, tables). Scanned PDFs and images need OCR, which is not enabled yet. CSV, XLSX, PPTX, ZIP, audio and video uploads arrive in later Phase 2 steps; such files are reported as `skipped`, not silently ignored.
+- **Merge, never replace.** Each file gets a random `file_id`; a file with the same name but different content is added alongside the old one. Identical content (SHA-256) is reported as `duplicate` and not indexed twice.
+- **Type detection uses file contents**, not the extension, so a PDF renamed to `.txt` is still handled as a PDF (with a warning).
+- **Safety limits** (each overridable in `.env`): single file 512 MB (`MAX_FILE_BYTES`), at most 200 files per folder or archive (`MAX_FILES_PER_ROOT`), 2 GB expanded size (`MAX_EXPANDED_BYTES`), 100:1 compression ratio (`MAX_COMPRESSION_RATIO`), nesting depth 3 (`MAX_NESTING_DEPTH`). DOCX files are checked as ZIP containers before they are opened.
+- **Citations** show the location in the file: `p. 3`, `pp. 3-4`, `¶ 12` or `lines 40-52` instead of a timestamp.
+- **Chunking** is by characters: `CHUNK_TARGET_CHARS` (default 1200) and `CHUNK_OVERLAP_CHARS` (default 150).
+- **Manifest.** Every file's status (`indexed`, `failed`, `skipped`) and error reason is recorded in `index.manifest.json`, next to the index (set `MANIFEST_PATH` to move it).
+- **`embed` and documents.** `embed` rebuilds only the video part of the index; documents added with `ingest` are kept. Old `index.joblib` files created before this feature load unchanged.
+- **Embedding model changes.** All chunks in one index must come from the same embedding model; ingesting with a different model is rejected with a clear message.
 
 **Original scripts.** The prototype scripts are preserved in `legacy/` (run them from the repo root).
 
@@ -166,8 +186,16 @@ Each file in `jsons/` holds the transcript for one video:
 ContextVault_AI/
 ├── backend/
 │   ├── app/
-│   │   ├── cli.py                 # extract / transcribe / embed / ask
-│   │   ├── core/                  # config (env-based) and logging
+│   │   ├── cli.py                 # extract / transcribe / embed / ingest / ask
+│   │   ├── core/                  # config (env-based), logging, filesystem helpers
+│   │   ├── ingestion/             # universal file ingestion (Phase 2)
+│   │   │   ├── models.py          # Chunk, FileNode, Locator, ExtractionResult, status/error codes
+│   │   │   ├── safety.py          # limits, hashing, path/filename sanitising, ZIP-bomb checks
+│   │   │   ├── detect.py          # magic-byte file type detection
+│   │   │   ├── manifest.py        # persistent per-file status record
+│   │   │   ├── chunker.py         # text chunking with locators
+│   │   │   ├── pipeline.py        # detect -> extract -> chunk -> embed -> merge
+│   │   │   └── extractors/        # txt, pdf, docx (registry-based)
 │   │   └── services/
 │   │       ├── audio.py           # FFmpeg extraction
 │   │       ├── transcription.py   # Whisper (lazy-loaded)
@@ -190,7 +218,9 @@ ContextVault_AI/
 
 ## Known limitations
 
-- Single user, local files only, and video content only (more formats and multi-user support are on the roadmap).
+- Single user and local files only. Video plus TXT, PDF-text and DOCX-text are searchable; CSV, XLSX, PPTX, archives, uploaded audio/video and OCR are still to come in Phase 2 (multi-user support is on the roadmap).
+- Chunk locators for documents are approximate at chunk boundaries: the overlap text repeated at the start of a chunk is not reflected in its page or paragraph range.
+- Password-protected PDFs are not opened.
 - The index is a local `joblib` file, which is fine for a prototype but does not scale. PostgreSQL + pgvector replaces it in Phase 3.
 - Whisper and Ollama quality depend on your hardware and models; the `MIN_SCORE` threshold needs tuning on real content.
 - It is command-line only for now.
@@ -208,7 +238,7 @@ ContextVault is being turned into a multi-user knowledge platform where every us
 Each phase will land as its own reviewed pull request:
 
 - [x] **Phase 1:** clean up and refactor the existing pipeline, add configuration, tests and docs
-- [ ] **Phase 2:** multi-format ingestion (video, audio, PDF, DOCX, TXT, CSV, XLSX)
+- [ ] **Phase 2:** multi-format ingestion (video, audio, PDF, DOCX, TXT, CSV, XLSX). *In progress: 2A (core, TXT, PDF text, DOCX text) done; 2B spreadsheets and audio/video uploads, 2C archives and PPTX, 2D OCR to follow.*
 - [ ] **Phase 3:** PostgreSQL + pgvector storage with migrations
 - [ ] **Phase 4:** JWT authentication and strict per-user isolation
 - [ ] **Phase 5:** S3-compatible file storage, batch upload and background processing with per-file status
