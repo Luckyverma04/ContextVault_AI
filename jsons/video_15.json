@@ -1,0 +1,19 @@
+{
+    "chunks": [
+        {
+            "number": "15",
+            "title": "video_15",
+            "start": 0.0,
+            "end": 1.0,
+            "text": "Clip 15"
+        },
+        {
+            "number": "15",
+            "title": "video_15",
+            "start": 1.68,
+            "end": 5.6000000000000005,
+            "text": "Engineering fixed the login bug, but the export still fails"
+        }
+    ],
+    "text": " Clip 15 Engineering fixed the login bug, but the export still fails"
+}

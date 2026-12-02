@@ -1,0 +1,19 @@
+{
+    "chunks": [
+        {
+            "number": "14",
+            "title": "video_14",
+            "start": 0.0,
+            "end": 1.0,
+            "text": "Clip 14"
+        },
+        {
+            "number": "14",
+            "title": "video_14",
+            "start": 1.76,
+            "end": 6.0,
+            "text": "A short audio sample about refunds, returns and shipping delays"
+        }
+    ],
+    "text": " Clip 14 A short audio sample about refunds, returns and shipping delays"
+}

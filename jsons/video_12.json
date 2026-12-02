@@ -1,0 +1,12 @@
+{
+    "chunks": [
+        {
+            "number": "12",
+            "title": "video_12",
+            "start": 0.0,
+            "end": 5.6000000000000005,
+            "text": "Clip 12. This clip tests how the transcriber handles a longer spoken sentence."
+        }
+    ],
+    "text": " Clip 12. This clip tests how the transcriber handles a longer spoken sentence."
+}

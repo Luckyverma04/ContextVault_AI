@@ -1,0 +1,19 @@
+{
+    "chunks": [
+        {
+            "number": "04",
+            "title": "video_04",
+            "start": 0.0,
+            "end": 1.0,
+            "text": "Clip 4"
+        },
+        {
+            "number": "04",
+            "title": "video_04",
+            "start": 1.5,
+            "end": 5.0,
+            "text": "The design team prefers a smaller logo in the top left corner."
+        }
+    ],
+    "text": " Clip 4 The design team prefers a smaller logo in the top left corner."
+}

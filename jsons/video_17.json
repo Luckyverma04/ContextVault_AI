@@ -1,0 +1,19 @@
+{
+    "chunks": [
+        {
+            "number": "17",
+            "title": "video_17",
+            "start": 0.0,
+            "end": 1.22,
+            "text": "Clip 17"
+        },
+        {
+            "number": "17",
+            "title": "video_17",
+            "start": 1.96,
+            "end": 4.96,
+            "text": "Placeholder videos help test upload pipelines"
+        }
+    ],
+    "text": " Clip 17 Placeholder videos help test upload pipelines"
+}

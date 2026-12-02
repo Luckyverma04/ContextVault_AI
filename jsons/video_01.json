@@ -1,0 +1,12 @@
+{
+    "chunks": [
+        {
+            "number": "01",
+            "title": "video_01",
+            "start": 0.0,
+            "end": 5.36,
+            "text": "Clip 1. The quick brown fox jumps over the lazy dog near the river bank."
+        }
+    ],
+    "text": " Clip 1. The quick brown fox jumps over the lazy dog near the river bank."
+}

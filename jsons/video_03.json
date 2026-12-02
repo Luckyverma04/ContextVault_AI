@@ -1,0 +1,19 @@
+{
+    "chunks": [
+        {
+            "number": "03",
+            "title": "video_03",
+            "start": 0.0,
+            "end": 1.0,
+            "text": "Clip 3"
+        },
+        {
+            "number": "03",
+            "title": "video_03",
+            "start": 1.5,
+            "end": 5.0,
+            "text": "Please back up the database before the migration tonight."
+        }
+    ],
+    "text": " Clip 3 Please back up the database before the migration tonight."
+}

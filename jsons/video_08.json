@@ -1,0 +1,19 @@
+{
+    "chunks": [
+        {
+            "number": "08",
+            "title": "video_08",
+            "start": 0.0,
+            "end": 1.0,
+            "text": "Clip 8"
+        },
+        {
+            "number": "08",
+            "title": "video_08",
+            "start": 1.0,
+            "end": 5.68,
+            "text": "The support mailbox received 42 tickets about password resets"
+        }
+    ],
+    "text": " Clip 8 The support mailbox received 42 tickets about password resets"
+}

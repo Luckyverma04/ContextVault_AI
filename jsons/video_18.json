@@ -1,0 +1,19 @@
+{
+    "chunks": [
+        {
+            "number": "18",
+            "title": "video_18",
+            "start": 0.0,
+            "end": 1.72,
+            "text": "Clip 18."
+        },
+        {
+            "number": "18",
+            "title": "video_18",
+            "start": 1.72,
+            "end": 4.64,
+            "text": "The sales team added 14 new accounts last month."
+        }
+    ],
+    "text": " Clip 18. The sales team added 14 new accounts last month."
+}

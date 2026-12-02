@@ -1,0 +1,59 @@
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Virtual environments
+venv/
+env/
+.venv/
+ENV/
+
+# Jupyter Notebook
+.ipynb_checkpoints/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Generated embeddings and model files
+*.joblib
+*.pkl
+*.pickle
+*.npy
+*.npz
+*.pt
+*.pth
+*.safetensors
+
+# Generated output files
+response.txt
+prompt.txt
+output/
+outputs/
+logs/
+output.json
+
+# Audio and video files
+audios/
+videos/
+
+# IDE settings
+.vscode/
+.idea/
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Python testing and coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Temporary files
+*.tmp
+*.log

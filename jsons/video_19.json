@@ -1,0 +1,19 @@
+{
+    "chunks": [
+        {
+            "number": "19",
+            "title": "video_19",
+            "start": 0.0,
+            "end": 1.12,
+            "text": "Clip 19"
+        },
+        {
+            "number": "19",
+            "title": "video_19",
+            "start": 1.76,
+            "end": 5.36,
+            "text": "Our documentation needs a clearer example of the setup step."
+        }
+    ],
+    "text": " Clip 19 Our documentation needs a clearer example of the setup step."
+}

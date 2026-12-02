@@ -1,0 +1,19 @@
+{
+    "chunks": [
+        {
+            "number": "10",
+            "title": "video_10",
+            "start": 0.0,
+            "end": 0.8,
+            "text": "Clip 10"
+        },
+        {
+            "number": "10",
+            "title": "video_10",
+            "start": 1.54,
+            "end": 4.86,
+            "text": "The search index rebuild finished faster than we predicted"
+        }
+    ],
+    "text": " Clip 10 The search index rebuild finished faster than we predicted"
+}
