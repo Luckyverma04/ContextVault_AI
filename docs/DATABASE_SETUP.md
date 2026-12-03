@@ -116,13 +116,19 @@ python -m pytest -q             # unit tests; PostgreSQL integration tests are s
 ```
 
 The integration tests need a real PostgreSQL with pgvector and are skipped unless
-`TEST_DATABASE_URL` is set. They create and drop a throw-away schema, but use a **dedicated test
-database or Neon branch**, never production:
+`TEST_DATABASE_URL` is set. They create and drop a throw-away schema (`cv_test_...`), but use a
+**dedicated test database or Neon branch**, never production. Use the branch's **direct** connection
+string (Neon > Connect, "Connection pooling" switched off, host without `-pooler`): schema isolation
+needs a per-connection `search_path`, which Neon's PgBouncer pooler cannot guarantee (and it rejects
+`search_path` as a startup option). The test helpers refuse a `-pooler` host, and refuse a URL that points
+at the same database as `DATABASE_URL`.
 
 ```powershell
-$env:TEST_DATABASE_URL = "postgresql://USER:PASSWORD@HOST/contextvault_test?sslmode=require"
-python -m pytest tests\test_db_postgres_integration.py -v
-Remove-Item Env:TEST_DATABASE_URL
+$sec = Read-Host "Neon TEST branch DIRECT url" -AsSecureString
+$env:TEST_DATABASE_URL = [System.Net.NetworkCredential]::new("", $sec).Password
+$env:REQUIRE_PG_TESTS = "1"      # a missing URL becomes an error instead of a silent skip
+python -m pytest tests\test_db_postgres_integration.py tests\test_storage_postgres.py -v -rs
+Remove-Item Env:TEST_DATABASE_URL, Env:REQUIRE_PG_TESTS
 ```
 
 A free local alternative is Docker:
@@ -142,6 +148,8 @@ python -m app.db init
 | `Could not enable the pgvector extension ... permission denied` | Run `CREATE EXTENSION vector;` in the Neon SQL Editor, then `alembic upgrade head`. |
 | `connection refused` / timeout on first request | Neon compute was suspended; retry (cold start takes a moment) or raise `DB_CONNECT_TIMEOUT`. |
 | `password authentication failed` | Re-copy the string from the Neon dashboard; URL-encode special characters. |
+| Integration tests all `skipped` | `TEST_DATABASE_URL` is not set in *this* PowerShell session (env vars do not survive a new window or `Remove-Item Env:`). Run with `-rs` to see the reason; set `REQUIRE_PG_TESTS=1` to make it an error. |
+| `TEST_DATABASE_URL points at Neon's pooled endpoint` | Use the direct connection string of the test branch (no `-pooler` in the host). |
 | Prepared-statement errors behind a pooler | Already handled (`prepare_threshold=None`); make sure you are on the current code. |
 | `expected 1024 dimensions` | The embedding model is not bge-m3. Embeddings in PostgreSQL must be 1024-d. |
 

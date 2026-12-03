@@ -21,13 +21,11 @@ from app.core.config import Settings
 from app.ingestion.chunker import chunk_units
 from app.ingestion.detect import detect_type
 from app.ingestion.extractors import ExtractionContext, get_extractor, run_extractor
-from app.ingestion.manifest import Manifest
 from app.ingestion.models import (
     Chunk, ErrorCode, FileNode, FileStatus, IngestionError, new_file_id, record_kind,
 )
 from app.ingestion.safety import SafetyLimits, check_file_size, sha256_file
-from app.services import index_store
-from app.services.index_store import Index
+from app.storage.base import Store
 
 log = logging.getLogger(__name__)
 
@@ -113,21 +111,21 @@ def _node(path: Path, root_id: str, source_type: str, size: int, sha: str, statu
 
 
 def ingest_file(
-    path: Path, settings: Settings, embed_fn: EmbedFn, manifest: Manifest, index: Index, limits: SafetyLimits
-) -> tuple[Index, IngestOutcome]:
-    """Ingest one file. Returns the (possibly extended) index and what happened."""
+    path: Path, settings: Settings, embed_fn: EmbedFn, store: Store, limits: SafetyLimits
+) -> IngestOutcome:
+    """Ingest one file into `store` and report what happened."""
     file_id = new_file_id()
     source_type, size, sha = "unknown", 0, ""
 
-    def fail(error: IngestionError, status: FileStatus = FileStatus.FAILED) -> tuple[Index, IngestOutcome]:
-        manifest.add(_node(path, file_id, source_type, size, sha, status,
-                           error_code=error.code, error_message=error.message))
-        return index, IngestOutcome(path, status, file_id, message=error.message, error_code=error.code)
+    def fail(error: IngestionError, status: FileStatus = FileStatus.FAILED) -> IngestOutcome:
+        store.record_failure(_node(path, file_id, source_type, size, sha, status,
+                                   error_code=error.code, error_message=error.message))
+        return IngestOutcome(path, status, file_id, message=error.message, error_code=error.code)
 
     if not path.is_file():
         # Nothing to hash or record: report only.
         err = IngestionError(ErrorCode.NOT_FOUND, f"File not found: {path}")
-        return index, IngestOutcome(path, FileStatus.FAILED, message=err.message, error_code=err.code)
+        return IngestOutcome(path, FileStatus.FAILED, message=err.message, error_code=err.code)
 
     try:
         size = path.stat().st_size
@@ -142,10 +140,10 @@ def ingest_file(
     if source_type == "empty":
         return fail(IngestionError(ErrorCode.EMPTY_FILE, "The file is empty."))
 
-    existing = manifest.find_indexed_by_sha256(sha)
+    existing = store.find_duplicate(sha)
     if existing is not None:
         msg = f"Identical content is already indexed as '{existing.name}'."
-        return index, IngestOutcome(path, FileStatus.DUPLICATE, existing.file_id, message=msg)
+        return IngestOutcome(path, FileStatus.DUPLICATE, existing.file_id, message=msg)
 
     extractor = get_extractor(source_type)
     if extractor is None:
@@ -183,35 +181,36 @@ def ingest_file(
 
     try:
         vectors = np.asarray(embed_fn([c.text for c in chunks], settings), dtype=np.float32)
-        new_index = index_store.append_records(index, [c.to_record(0) for c in chunks], vectors)
+        store.add_file(
+            _node(path, file_id, source_type, size, sha, FileStatus.INDEXED,
+                  chunk_count=len(chunks), warnings=warnings),
+            chunks, vectors,
+        )
     except Exception as exc:
         return fail(IngestionError(ErrorCode.EMBEDDING_FAILED, f"Embedding failed: {exc}"))
 
-    manifest.add(_node(path, file_id, source_type, size, sha, FileStatus.INDEXED,
-                       chunk_count=len(chunks), warnings=warnings))
-    return new_index, IngestOutcome(path, FileStatus.INDEXED, file_id, chunks=len(chunks), warnings=warnings)
+    return IngestOutcome(path, FileStatus.INDEXED, file_id, chunks=len(chunks), warnings=warnings)
 
 
 def ingest_paths(
-    paths: Sequence[Path], settings: Settings, embed_fn: EmbedFn, *, save: bool = True
+    paths: Sequence[Path], settings: Settings, embed_fn: EmbedFn, *, save: bool = True,
+    store: Optional[Store] = None,
 ) -> IngestReport:
-    """Ingest files/folders into the index at `settings.index_path`, recording the manifest at
-    `settings.manifest_path`. Index is saved before the manifest; both are written even if a
-    later file raises (e.g. Ctrl+C), so completed work is not lost."""
+    """Ingest files/folders into the configured store (the file backend unless `store` is given).
+    Completed work is persisted even if a later file raises (e.g. Ctrl+C)."""
     limits = SafetyLimits.from_settings(settings)
     files = expand_inputs(paths, limits)
-    manifest = Manifest.load(settings.manifest_file)
-    index = index_store.load_index(settings.index_path) if settings.index_path.is_file() else index_store.empty_index()
+    if store is None:
+        from app.storage.factory import get_store
+
+        store = get_store(settings)
+    store.begin_ingest()
 
     report = IngestReport()
     try:
         for path in files:
-            index, outcome = ingest_file(path, settings, embed_fn, manifest, index, limits)
-            report.outcomes.append(outcome)
+            report.outcomes.append(ingest_file(path, settings, embed_fn, store, limits))
     finally:
         if save:
-            if report.total_chunks:
-                index_store.save_index(index, settings.index_path)
-            if manifest.dirty:
-                manifest.save()
+            store.flush()
     return report
