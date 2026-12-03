@@ -1,24 +1,24 @@
 """Integration tests against a real PostgreSQL + pgvector database.
 
-Skipped unless TEST_DATABASE_URL is set. They run inside a throw-away schema that is dropped
-afterwards, so they are safe on a dev database (still: never point this at production).
+Skipped unless TEST_DATABASE_URL is set (set REQUIRE_PG_TESTS=1 to make a missing URL an error instead).
+They run inside a throw-away schema that is dropped afterwards (see tests/pg_support.py). Use a
+DEDICATED test database or Neon branch and Neon's DIRECT (non "-pooler") connection string:
 
-    $env:TEST_DATABASE_URL = "postgresql://user:pass@localhost:5432/contextvault_test"
-    python -m pytest tests/test_db_postgres_integration.py -v
+    $env:TEST_DATABASE_URL = "postgresql://user:pass@ep-xxxx.region.aws.neon.tech/neondb?sslmode=require"
+    $env:REQUIRE_PG_TESTS = "1"
+    python -m pytest tests/test_db_postgres_integration.py -v -rs
 """
-import os
-import uuid
-
 import pytest
 
-TEST_URL = os.getenv("TEST_DATABASE_URL", "").strip()
-pytestmark = pytest.mark.skipif(not TEST_URL, reason="TEST_DATABASE_URL is not set (no PostgreSQL/pgvector available)")
+from tests.pg_support import RUN_PG, SCHEMA_PREFIX, requires_pg, schema_engine
 
-if TEST_URL:
+pytestmark = requires_pg
+
+if RUN_PG:
     from alembic import command
     from alembic.autogenerate import compare_metadata
     from alembic.runtime.migration import MigrationContext
-    from sqlalchemy import create_engine, func, select, text
+    from sqlalchemy import func, select, text
     from sqlalchemy.exc import DataError, IntegrityError, ProgrammingError
     from sqlalchemy.orm import Session
 
@@ -26,7 +26,7 @@ if TEST_URL:
     from app.db.health import check_database
     from app.db.init_db import alembic_config, init_database, run_migrations
     from app.db.models import Chunk, ChunkEmbedding, Document
-    from app.db.session import normalize_database_url, session_scope, create_session_factory
+    from app.db.session import session_scope, create_session_factory
 
 
 def vec(i: int, dim: int = 1024) -> list[float]:
@@ -37,27 +37,15 @@ def vec(i: int, dim: int = 1024) -> list[float]:
 
 @pytest.fixture(scope="module")
 def engine():
-    schema = "cv_test_" + uuid.uuid4().hex[:10]
-    admin = create_engine(normalize_database_url(TEST_URL))
-    with admin.begin() as conn:
-        conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
-        conn.execute(text(f'CREATE SCHEMA "{schema}"'))
-    eng = create_engine(normalize_database_url(TEST_URL), connect_args={"options": f"-csearch_path={schema},public"})
-    try:
-        init_database(eng)
+    with schema_engine() as eng:  # creates + migrates a throw-away schema, drops it afterwards
         # Safety net: everything below must run in the throw-away schema, never in another schema
         # that happens to be on the search_path (e.g. an already-migrated "public").
         with eng.connect() as conn:
-            found = {r[0] for r in conn.execute(text(
-                "SELECT tablename FROM pg_tables WHERE schemaname = :s"), {"s": schema})}
             current = conn.execute(text("SELECT current_schema()")).scalar_one()
-        assert current == schema and {"documents", "chunks", "chunk_embeddings", "alembic_version"} <= found, found
+            found = {r[0] for r in conn.execute(text(
+                "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"))}
+        assert current.startswith(SCHEMA_PREFIX) and {"documents", "chunks", "chunk_embeddings", "alembic_version"} <= found, found
         yield eng
-    finally:
-        eng.dispose()
-        with admin.begin() as conn:
-            conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
-        admin.dispose()
 
 
 @pytest.fixture

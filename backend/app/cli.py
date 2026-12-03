@@ -28,6 +28,7 @@ from app.services import audio, index_store, ollama, transcription, transcripts
 from app.services.answering import AnswerResult, answer_question
 from app.services.audio import AudioExtractionError
 from app.services.ollama import OllamaError
+from app.storage.factory import get_store
 
 
 def _print_result(result: AnswerResult) -> None:
@@ -57,16 +58,14 @@ def cmd_transcribe(args, settings) -> int:
 def cmd_embed(args, settings) -> int:
     items = transcripts.load_transcripts(settings.transcripts_dir)
     # `embed` rebuilds the VIDEO part of the index. Documents added with `ingest` are kept.
-    # They are read first so a problem with the existing index shows up before the slow embedding.
-    kept = index_store.ingested_part(index_store.load_index(settings.index_path)) \
-        if settings.index_path.is_file() else index_store.empty_index()
-    index = index_store.build_index(items, settings, ollama.embed_texts)
-    if len(kept):
-        index = index_store.append_records(index, kept.records, kept.embeddings)
-    index_store.save_index(index, settings.index_path)
-    print(f"Indexed {len(index) - len(kept)} chunks from {len(items)} videos -> {settings.index_path}")
-    if len(kept):
-        print(f"Kept {len(kept)} chunk(s) from ingested documents.")
+    # The store checks its existing data first, so a problem shows up before the slow embedding.
+    store = get_store(settings)
+    video_chunks, kept = store.replace_video_chunks(
+        lambda: index_store.build_index(items, settings, ollama.embed_texts)
+    )
+    print(f"Indexed {video_chunks} chunks from {len(items)} videos -> {store.location}")
+    if kept:
+        print(f"Kept {kept} chunk(s) from ingested documents.")
     return 0
 
 
@@ -104,9 +103,7 @@ def cmd_ask(args, settings) -> int:
     if not question:
         print("Please enter a question.", file=sys.stderr)
         return 2
-    index = index_store.load_index(settings.index_path)
-    if args.source:
-        index = index_store.filter_index(index, args.source)
+    index = get_store(settings).open_search(args.source)
     _print_result(answer_question(question, index, settings))
     return 0
 
