@@ -20,7 +20,14 @@ def search(index: Index, query_vector: np.ndarray, top_k: int, min_score: float)
     Because stored vectors are unit length, cosine similarity is just a dot product.
     Rows are addressed by position, so there is no label/position mix-up.
     """
-    if len(index) == 0 or top_k <= 0:
+    if top_k <= 0:
+        return []
+    # A storage backend that ranks inside its own database (PostgreSQL + pgvector) provides its
+    # own `search(query_vector, top_k, min_score)` returning the same `Hit` list.
+    backend_search = getattr(index, "search", None)
+    if callable(backend_search):
+        return backend_search(query_vector, top_k, min_score)
+    if len(index) == 0:
         return []
     scores = index.embeddings @ normalise(query_vector)
     order = np.argsort(-scores)[:top_k]

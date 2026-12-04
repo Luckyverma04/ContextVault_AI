@@ -200,17 +200,22 @@ def ingest_paths(
     Completed work is persisted even if a later file raises (e.g. Ctrl+C)."""
     limits = SafetyLimits.from_settings(settings)
     files = expand_inputs(paths, limits)
+    owns_store = store is None
     if store is None:
         from app.storage.factory import get_store
 
         store = get_store(settings)
-    store.begin_ingest()
-
-    report = IngestReport()
     try:
-        for path in files:
-            report.outcomes.append(ingest_file(path, settings, embed_fn, store, limits))
+        store.begin_ingest()
+
+        report = IngestReport()
+        try:
+            for path in files:
+                report.outcomes.append(ingest_file(path, settings, embed_fn, store, limits))
+        finally:
+            if save:
+                store.flush()
     finally:
-        if save:
-            store.flush()
+        if owns_store:  # a store passed in by the caller stays open for the caller to use
+            store.close()
     return report

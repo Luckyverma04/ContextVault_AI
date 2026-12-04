@@ -119,12 +119,34 @@ Run these from the `backend/` folder:
 | 3 | `python -m app.cli embed` | Merges segments into ~45 s windows, embeds them with BGE-M3, and saves `index.joblib` |
 | 4 | `python -m app.cli ask "your question"` | Retrieves the best chunks and prints a grounded answer with sources |
 | + | `python -m app.cli ingest FILE_OR_FOLDER...` | Adds documents, spreadsheets and uploaded audio/video to the same index; see [Document ingestion](#document-ingestion) |
+| + | `python -m app.cli import-index [--dry-run]` | PostgreSQL only: imports an old `index.joblib` + manifest; see [PostgreSQL storage](#postgresql-storage-optional) |
+| + | `python -m app.cli db-health` | PostgreSQL only: connection, pgvector and migration check (same as `python -m app.db check`) |
 
 **Try it without any videos.** The repository already includes sample transcripts in `jsons/`, so you can run only steps 3 and 4.
 
 **Sources are never made up.** The model only cites numbered excerpts like `[2]`. The video name and timestamps shown under *Sources* are looked up from your index, and citations to excerpts that were not retrieved are removed. If nothing in your data is similar enough to the question, you get a "couldn't find anything" answer and the LLM is not called at all.
 
 **Tuning.** Use `--top-k` and `--min-score` on `ask`, or the matching variables in `.env` (see `.env.example`). The default `MIN_SCORE` is a starting point; tune it on your own content.
+
+### PostgreSQL storage (optional)
+
+By default everything is stored in `index.joblib` plus a JSON manifest. Set `STORAGE_BACKEND=postgres`
+and `DATABASE_URL` and the **same** `ingest`, `embed` and `ask` commands store chunks and embeddings in
+PostgreSQL + pgvector instead. Nothing ever falls back silently to files: if the database is
+unreachable or not migrated, the command fails with an explanation.
+
+```bash
+python -m app.db init                    # once: enable pgvector, apply migrations
+python -m app.cli db-health              # check connection / extension / schema
+python -m app.cli import-index --dry-run # optional: preview moving an old index.joblib in
+python -m app.cli import-index           # ...and import it (idempotent; originals untouched)
+python -m app.cli ingest report.pdf      # then use the usual commands
+python -m app.cli ask --source report "what changed in Q3?"
+```
+
+Full setup, migrations, import, video embedding and troubleshooting: [docs/DATABASE_SETUP.md](docs/DATABASE_SETUP.md).
+The PostgreSQL code paths for search, import and `embed` are covered by integration tests that need a
+real test database (`TEST_DATABASE_URL`); without one they are skipped.
 
 ### Document ingestion
 
@@ -213,7 +235,7 @@ Each file in `jsons/` holds the transcript for one video:
 ContextVault_AI/
 ├── backend/
 │   ├── app/
-│   │   ├── cli.py                 # extract / transcribe / embed / ingest / ask
+│   │   ├── cli.py                 # extract / transcribe / embed / ingest / ask / import-index / db-health
 │   │   ├── core/                  # config (env-based), logging, filesystem helpers
 │   │   ├── ingestion/             # universal file ingestion (Phase 2)
 │   │   │   ├── models.py          # Chunk, FileNode, Locator, ExtractionResult, status/error codes
@@ -224,6 +246,10 @@ ContextVault_AI/
 │   │   │   ├── pipeline.py        # detect -> extract -> chunk -> embed -> merge
 │   │   │   ├── tabular.py         # CSV/XLSX helpers: header detection, header-preserving row chunks
 │   │   │   └── extractors/        # txt, pdf, docx, csv, xlsx, audio/video (registry-based)
+│   │   ├── db/                    # PostgreSQL + pgvector models, sessions, health checks, migrations helpers
+│   │   ├── storage/               # Store interface; FileStore (default) and PostgresStore
+│   │   │   ├── pg_search.py       # pgvector similarity search used by `ask`
+│   │   │   └── legacy_import.py   # read/validate an old index.joblib + manifest for import-index
 │   │   └── services/
 │   │       ├── audio.py           # FFmpeg extraction
 │   │       ├── transcription.py   # Whisper (lazy-loaded)
@@ -233,11 +259,12 @@ ContextVault_AI/
 │   │       ├── index_store.py     # build / save / load the index
 │   │       ├── retrieval.py       # cosine similarity + threshold
 │   │       └── answering.py       # grounded prompt + validated sources
+│   ├── migrations/                # Alembic (0001_initial)
 │   ├── tests/
 │   └── requirements*.txt
 ├── legacy/                        # original prototype scripts (unchanged)
 ├── jsons/                         # sample transcripts (one JSON per video)
-├── docs/images/
+├── docs/                          # DATABASE_SETUP.md, images
 ├── .env.example
 └── .github/workflows/ci.yml
 ```
@@ -249,7 +276,7 @@ ContextVault_AI/
 - Single user and local files only. Video, audio, TXT, PDF-text, DOCX-text, CSV and XLSX are searchable; PPTX, archives and OCR are still to come in Phase 2 (multi-user support is on the roadmap).
 - Chunk locators for documents are approximate at chunk boundaries: the overlap text repeated at the start of a chunk is not reflected in its page or paragraph range.
 - Password-protected PDFs are not opened.
-- The index is a local `joblib` file, which is fine for a prototype but does not scale. PostgreSQL + pgvector replaces it in Phase 3.
+- The default index is a local `joblib` file, which is fine for a prototype but does not scale. PostgreSQL + pgvector is available as an opt-in backend (`STORAGE_BACKEND=postgres`); its search, import and `embed` paths still need to be verified against a real database (see the roadmap).
 - Whisper and Ollama quality depend on your hardware and models; the `MIN_SCORE` threshold needs tuning on real content.
 - It is command-line only for now.
 
@@ -267,7 +294,7 @@ Each phase will land as its own reviewed pull request:
 
 - [x] **Phase 1:** clean up and refactor the existing pipeline, add configuration, tests and docs
 - [ ] **Phase 2:** multi-format ingestion (video, audio, PDF, DOCX, TXT, CSV, XLSX). *In progress: 2A (core, TXT, PDF text, DOCX text) and 2B (CSV, XLSX, audio/video uploads) done; 2C archives and PPTX, 2D OCR to follow.*
-- [ ] **Phase 3:** PostgreSQL + pgvector storage with migrations
+- [ ] **Phase 3:** PostgreSQL + pgvector storage with migrations. *Part 1 (schema, migrations, health checks) and Part 2 stages 1-2 (storage interface, ingestion) are merged; stages 3-6 (pgvector search/`ask`, `import-index`, PostgreSQL `embed`, CLI/docs/CI) are implemented on this branch but not yet verified against a real PostgreSQL database, so this box stays unchecked until they are.*
 - [ ] **Phase 4:** JWT authentication and strict per-user isolation
 - [ ] **Phase 5:** S3-compatible file storage, batch upload and background processing with per-file status
 - [ ] **Phase 6:** semantic caching, invalidated whenever a knowledge base changes

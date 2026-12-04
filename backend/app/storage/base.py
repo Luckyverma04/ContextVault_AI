@@ -67,6 +67,15 @@ class Store(ABC):
         files. Existing data is checked *before* `build()` runs (it is slow), so a storage
         problem surfaces first. Returns (video_chunks, kept_document_chunks)."""
 
+    # ---- legacy index import -------------------------------------------------------------
+    def import_legacy_index(self, data: Any, dry_run: bool = False) -> Any:
+        """Import a legacy `index.joblib` + manifest (`app.storage.legacy_import.LegacyData`).
+        Only the PostgreSQL backend supports it: the file backend already *is* that format."""
+        raise StorageNotAvailableError(
+            f"import-index imports into PostgreSQL, but the '{self.backend_name}' backend is selected. "
+            "Set STORAGE_BACKEND=postgres (and DATABASE_URL) to import."
+        )
+
     # ---- lifecycle ---------------------------------------------------------------------
     def close(self) -> None:  # pragma: no cover - default is a no-op
         return None
