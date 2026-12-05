@@ -1,3 +1,9 @@
+. : AuthorizationManager check failed.
+At line:1 char:3
++ . 'C:\Users\Lucky\OneDrive\Documents\WindowsPowerShell\profile.ps1'
++   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : SecurityError: (:) [], PSSecurityException
+    + FullyQualifiedErrorId : UnauthorizedAccess
 """Add the Phase 4A-1 multi-user database foundation.
 
 Ownership is deliberately nullable in this migration. Existing documents and chunks
@@ -67,7 +73,6 @@ def upgrade() -> None:
     # Replace the single-column child FKs with owner-aware FKs. A NULL owner keeps
     # legacy rows valid; once both sides are owned, PostgreSQL enforces the match.
     op.drop_constraint("fk_documents_parent_file_id_documents", "documents", type_="foreignkey")
-    op.drop_constraint("fk_chunks_file_id_documents", "chunks", type_="foreignkey")
 
     op.create_foreign_key(
         "fk_documents_owner_id_users", "documents", "users", ["owner_id"], ["id"], ondelete="SET NULL"
@@ -107,14 +112,6 @@ def downgrade() -> None:
     op.drop_constraint("fk_chunks_owner_id_users", "chunks", type_="foreignkey")
     op.drop_constraint("fk_documents_owner_id_users", "documents", type_="foreignkey")
     op.create_foreign_key(
-        "fk_chunks_file_id_documents",
-        "chunks",
-        "documents",
-        ["file_id"],
-        ["file_id"],
-        ondelete="CASCADE",
-    )
-    op.create_foreign_key(
         "fk_documents_parent_file_id_documents",
         "documents",
         "documents",
@@ -126,4 +123,5 @@ def downgrade() -> None:
     op.drop_column("documents", "owner_id")
     op.drop_index("ix_users_email", table_name="users")
     op.drop_table("users")
+
 
