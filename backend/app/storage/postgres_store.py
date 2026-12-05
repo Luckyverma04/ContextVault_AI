@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 from contextlib import contextmanager
 from typing import Any, Callable, Iterator, Optional, Sequence
+import uuid
 
 import numpy as np
 from sqlalchemy import delete, func, select
@@ -196,10 +197,16 @@ class PostgresStore(Store):
         """Nothing is buffered: every operation has already committed."""
 
     # ---- search (Stage 3) -------------------------------------------------------------------
-    def open_search(self, source: Optional[str] = None) -> Any:
+    def open_search(
+        self,
+        source: Optional[str] = None,
+        *,
+        owner_id: Optional[uuid.UUID] = None,
+        include_unowned: bool = False,
+    ) -> Any:
         from app.storage.pg_search import PgSearchIndex  # lazy: keeps module import light
 
-        return PgSearchIndex.open(self, source)
+        return PgSearchIndex.open(self, source, owner_id=owner_id, include_unowned=include_unowned)
 
     # ---- legacy video embedding (Stage 5) ---------------------------------------------------
     def replace_video_chunks(self, build: Callable[[], Index]) -> tuple[int, int]:

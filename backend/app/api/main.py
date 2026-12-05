@@ -14,7 +14,9 @@ from app.auth.service import AuthService
 from app.core.config import Settings, get_settings
 from app.db.models import User
 from app.db.models import Conversation
+from app.services.answering import answer_question
 from app.services.history import add_message, record_audit
+from app.storage.factory import get_store
 from sqlalchemy.orm import Session
 
 app = FastAPI(title="ContextVault AI API")
@@ -36,6 +38,10 @@ class ConversationCreate(BaseModel):
 
 class MessageCreate(BaseModel):
     content: str
+
+
+class AskRequest(BaseModel):
+    question: str
 
 
 def _conversation_for_user(session: Session, conversation_id, user: User) -> Conversation:
@@ -165,3 +171,42 @@ def create_message(
     )
     session.commit()
     return {"id": message.id, "role": message.role, "content": message.content, "citations": message.citations}
+
+
+@app.post("/conversations/{conversation_id}/ask")
+def ask(
+    conversation_id: uuid.UUID,
+    payload: AskRequest,
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, object]:
+    conversation = _conversation_for_user(session, conversation_id, user)
+    question = payload.question.strip()
+    if not question:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Question must not be empty.")
+    if settings.storage_backend != "postgres":
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Authenticated API requires PostgreSQL storage.")
+
+    store = get_store(settings)
+    try:
+        index = store.open_search(owner_id=user.id if not user.is_admin else None, include_unowned=user.is_admin)
+        result = answer_question(question, index, settings)
+        add_message(session, conversation, role="user", content=question)
+        citations = [
+            {"ref": source.ref, "title": source.title, "file_id": source.file_id, "score": source.score}
+            for source in result.sources
+        ]
+        add_message(session, conversation, role="assistant", content=result.answer, citations=citations)
+        record_audit(
+            session,
+            actor_user_id=user.id,
+            action="conversation.asked",
+            resource_type="conversation",
+            resource_id=str(conversation.id),
+            metadata={"grounded": result.grounded, "source_count": len(result.sources)},
+        )
+        session.commit()
+        return {"answer": result.answer, "grounded": result.grounded, "sources": citations}
+    finally:
+        store.close()

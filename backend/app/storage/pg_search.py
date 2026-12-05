@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 from typing import Any, Optional
+import uuid
 
 import numpy as np
 from sqlalchemy import distinct, func, or_, select, text
@@ -51,16 +52,25 @@ def search_record(row: m.Chunk) -> dict[str, Any]:
 class PgSearchIndex:
     """Duck-typed stand-in for Index, backed by PostgreSQL."""
 
-    def __init__(self, store: Any, source: Optional[str], total: int):
+    def __init__(self, store: Any, source: Optional[str], total: int, owner_id: Optional[uuid.UUID], include_unowned: bool):
         self._store = store
         self.source = source
         self._total = total
+        self.owner_id = owner_id
+        self.include_unowned = include_unowned
 
     def __len__(self) -> int:
         return self._total
 
     @classmethod
-    def open(cls, store: Any, source: Optional[str]) -> "PgSearchIndex":
+    def open(
+        cls,
+        store: Any,
+        source: Optional[str],
+        *,
+        owner_id: Optional[uuid.UUID] = None,
+        include_unowned: bool = False,
+    ) -> "PgSearchIndex":
         """Verify the database is usable and has searchable chunks."""
         store._ensure_ready()
         titles: list[str] = []
@@ -75,15 +85,18 @@ class PgSearchIndex:
                     m.ChunkEmbedding.chunk_pk == m.Chunk.id,
                 )
             )
+            if owner_id is not None:
+                base_query = base_query.where(m.Chunk.owner_id == owner_id)
+            elif not include_unowned:
+                # Legacy callers retain their existing all-data behavior by omitting the filter.
+                pass
 
             total_all = s.execute(base_query).scalar_one()
 
             if source:
                 if source.strip():
                     condition = source_condition(source)
-                    total = s.execute(
-                        base_query.where(condition)
-                    ).scalar_one()
+                    total = s.execute(base_query.where(condition)).scalar_one()
 
                     if total == 0:
                         titles = list(
@@ -123,6 +136,8 @@ class PgSearchIndex:
             store,
             source if source and source.strip() else None,
             total,
+            owner_id,
+            include_unowned,
         )
 
     def search(
@@ -161,6 +176,8 @@ class PgSearchIndex:
 
         if self.source:
             stmt = stmt.where(source_condition(self.source))
+        if self.owner_id is not None:
+            stmt = stmt.where(m.Chunk.owner_id == self.owner_id)
 
         with self._store._db("searching") as s:
             self._store._check_single_model(s)
