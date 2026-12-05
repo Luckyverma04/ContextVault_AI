@@ -16,15 +16,18 @@ Notes on the schema:
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import uuid
 from typing import Any, Optional
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     Computed,
     DateTime,
     Float,
     ForeignKey,
+    ForeignKeyConstraint,
     Identity,
     Index,
     Integer,
@@ -34,7 +37,7 @@ from sqlalchemy import (
     func,
     text as sql_text,
 )
-from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR
+from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
 from pgvector.sqlalchemy import Vector
 
@@ -54,16 +57,52 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+class User(Base):
+    """Application identity and authentication foundation.
+
+    Ownership is introduced in migration 0002 as nullable so existing rows are not
+    silently claimed. Password verification and request authentication are later
+    phases; this model stores only the password hash produced by that layer.
+    """
+
+    __tablename__ = "users"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=sql_text("gen_random_uuid()")
+    )
+    email: Mapped[str] = mapped_column(String(320), nullable=False)
+    password_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=sql_text("true")
+    )
+    is_admin: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sql_text("false")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now(), onupdate=_utcnow
+    )
+
+    documents: Mapped[list["Document"]] = relationship(back_populates="owner", viewonly=True)
+    chunks: Mapped[list["Chunk"]] = relationship(back_populates="owner", viewonly=True)
+
+    __table_args__ = (
+        UniqueConstraint("email", name="uq_users_email"),
+        Index("ix_users_email", "email"),
+    )
+
+
 class Document(Base):
     """One file known to the system (a root upload or an extracted child); mirrors `FileNode`."""
 
     __tablename__ = "documents"
 
     file_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), nullable=True)
     root_file_id: Mapped[str] = mapped_column(String(64), nullable=False)
-    parent_file_id: Mapped[Optional[str]] = mapped_column(
-        String(64), ForeignKey("documents.file_id", ondelete="CASCADE"), nullable=True
-    )
+    parent_file_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     name: Mapped[str] = mapped_column(Text, nullable=False)
     source_path: Mapped[str] = mapped_column(Text, nullable=False, default="")
     source_type: Mapped[str] = mapped_column(String(32), nullable=False)
@@ -91,8 +130,10 @@ class Document(Base):
     )
 
     chunks: Mapped[list["Chunk"]] = relationship(
-        back_populates="document", cascade="all, delete-orphan", passive_deletes=True
+        back_populates="document", cascade="all, delete-orphan", passive_deletes=True,
+        foreign_keys="Chunk.file_id",
     )
+    owner: Mapped[Optional[User]] = relationship(back_populates="documents", viewonly=True)
 
     __table_args__ = (
         CheckConstraint(
@@ -101,6 +142,17 @@ class Document(Base):
         CheckConstraint("depth >= 0", name="depth_nonnegative"),
         CheckConstraint("size_bytes >= 0", name="size_nonnegative"),
         CheckConstraint("chunk_count >= 0", name="chunk_count_nonnegative"),
+        ForeignKeyConstraint(
+            ["owner_id"], ["users.id"], name="fk_documents_owner_id_users", ondelete="SET NULL"
+        ),
+        ForeignKeyConstraint(
+            ["owner_id", "parent_file_id"],
+            ["documents.owner_id", "documents.file_id"],
+            name="fk_documents_parent_owner_file",
+            ondelete="CASCADE",
+        ),
+        UniqueConstraint("owner_id", "file_id", name="uq_documents_owner_file_id"),
+        Index("ix_documents_owner_id", "owner_id"),
         Index("ix_documents_root_file_id", "root_file_id"),
         Index("ix_documents_parent_file_id", "parent_file_id"),
         Index("ix_documents_sha256", "sha256"),
@@ -160,9 +212,8 @@ class Chunk(Base):
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(always=False), primary_key=True)
     chunk_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
-    file_id: Mapped[Optional[str]] = mapped_column(
-        String(64), ForeignKey("documents.file_id", ondelete="CASCADE"), nullable=True
-    )
+    owner_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), nullable=True)
+    file_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     root_file_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     chunk_key: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     title: Mapped[str] = mapped_column(Text, nullable=False)
@@ -188,7 +239,8 @@ class Chunk(Base):
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
     )
 
-    document: Mapped[Optional[Document]] = relationship(back_populates="chunks")
+    document: Mapped[Optional[Document]] = relationship(back_populates="chunks", foreign_keys=[file_id])
+    owner: Mapped[Optional[User]] = relationship(back_populates="chunks", viewonly=True)
     embedding: Mapped[Optional["ChunkEmbedding"]] = relationship(
         back_populates="chunk", cascade="all, delete-orphan", passive_deletes=True, uselist=False
     )
@@ -196,6 +248,19 @@ class Chunk(Base):
     __table_args__ = (
         # Postgres allows many NULLs in a unique index, so legacy records (no chunk_key) are fine.
         UniqueConstraint("chunk_key", name="uq_chunks_chunk_key"),
+        ForeignKeyConstraint(
+            ["owner_id"], ["users.id"], name="fk_chunks_owner_id_users", ondelete="SET NULL"
+        ),
+        ForeignKeyConstraint(
+            ["file_id"], ["documents.file_id"], name="fk_chunks_file_id_documents", ondelete="CASCADE"
+        ),
+        ForeignKeyConstraint(
+            ["owner_id", "file_id"],
+            ["documents.owner_id", "documents.file_id"],
+            name="fk_chunks_owner_file_documents",
+            ondelete="CASCADE",
+        ),
+        Index("ix_chunks_owner_id", "owner_id"),
         Index("ix_chunks_file_id", "file_id"),
         Index("ix_chunks_root_file_id", "root_file_id"),
         Index("ix_chunks_source_type", "source_type"),
@@ -294,3 +359,5 @@ class ChunkEmbedding(Base):
     @validates("embedding")
     def _validate_embedding(self, _key: str, value: Any) -> list[float]:
         return validate_embedding(value)
+
+

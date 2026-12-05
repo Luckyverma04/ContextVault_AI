@@ -11,7 +11,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.schema import CreateIndex, CreateTable
 
 from app.db.base import Base
-from app.db.models import Chunk, ChunkEmbedding, Document
+from app.db.models import Chunk, ChunkEmbedding, Document, User
 from app.db.vectors import EMBEDDING_DIM, EmbeddingDimensionError, validate_embedding
 from app.ingestion.models import Chunk as IngestChunk
 from app.ingestion.models import FileNode, FileStatus, Locator
@@ -28,7 +28,19 @@ def index_ddl(table, name):
 
 
 def test_tables_registered():
-    assert set(Base.metadata.tables) == {"documents", "chunks", "chunk_embeddings"}
+    assert set(Base.metadata.tables) == {"users", "documents", "chunks", "chunk_embeddings"}
+
+
+def test_user_model_has_uuid_identity_and_authentication_foundation():
+    assert str(User.__table__.c.id.type).upper().startswith("UUID")
+    assert not User.__table__.c.password_hash.nullable
+    assert any(c.name == "uq_users_email" for c in User.__table__.constraints)
+
+
+def test_ownership_is_nullable_and_chunk_key_constraint_is_unchanged():
+    assert Document.__table__.c.owner_id.nullable
+    assert Chunk.__table__.c.owner_id.nullable
+    assert any(c.name == "uq_chunks_chunk_key" for c in Chunk.__table__.constraints)
 
 
 def test_embedding_dimension_is_1024_in_ddl():
@@ -67,9 +79,22 @@ def test_expected_indexes_exist():
 
 def test_chunk_key_is_unique_and_foreign_keys_cascade():
     assert any(c.name == "uq_chunks_chunk_key" for c in Chunk.__table__.constraints)
-    for table in (Chunk.__table__, ChunkEmbedding.__table__, Document.__table__):
-        for fk in table.foreign_keys:
-            assert fk.ondelete == "CASCADE"
+    cascade_fks = [
+        fk for table in (Chunk.__table__, ChunkEmbedding.__table__, Document.__table__)
+        for fk in table.foreign_keys
+        if fk.constraint.name not in {"fk_documents_owner_id_users", "fk_chunks_owner_id_users"}
+    ]
+    assert all(fk.ondelete == "CASCADE" for fk in cascade_fks)
+    owner_fks = {
+        fk.constraint.name: fk.ondelete
+        for table in (Document.__table__, Chunk.__table__)
+        for fk in table.foreign_keys
+        if fk.constraint.name in {"fk_documents_owner_id_users", "fk_chunks_owner_id_users"}
+    }
+    assert owner_fks == {
+        "fk_documents_owner_id_users": "SET NULL",
+        "fk_chunks_owner_id_users": "SET NULL",
+    }
 
 
 def test_mapper_configures():
@@ -161,3 +186,4 @@ def test_model_validator_runs_on_assignment():
     assert len(row.embedding) == 1024
     with pytest.raises(EmbeddingDimensionError):
         ChunkEmbedding(embedding=[0.0] * 256)
+

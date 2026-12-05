@@ -10,7 +10,7 @@ from sqlalchemy.engine import make_url
 
 from app.core.config import get_settings
 
-EXPECTED_TABLES = ("documents", "chunks", "chunk_embeddings")
+EXPECTED_TABLES = ("users", "documents", "chunks", "chunk_embeddings")
 
 
 @dataclass
@@ -121,3 +121,4 @@ def storage_backend_summary() -> dict:
     """Which backend is selected (never includes the URL)."""
     settings = get_settings()
     return {"storage_backend": settings.storage_backend, "database_configured": bool(settings.database_url)}
+

@@ -1,8 +1,13 @@
+import os
 import re
 import zlib
 
 import numpy as np
 import pytest
+
+# Tests must never inherit a database URL from the repository's developer .env.
+# Individual PostgreSQL integration runs must provide TEST_DATABASE_URL explicitly.
+os.environ.setdefault("PYTHON_DOTENV_DISABLED", "true")
 
 from app.core.config import Settings
 

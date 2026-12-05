@@ -25,7 +25,7 @@ if RUN_PG:
     from app.db.base import Base
     from app.db.health import check_database
     from app.db.init_db import alembic_config, init_database, run_migrations
-    from app.db.models import Chunk, ChunkEmbedding, Document
+    from app.db.models import Chunk, ChunkEmbedding, Document, User
     from app.db.session import session_scope, create_session_factory
 
 
@@ -44,7 +44,7 @@ def engine():
             current = conn.execute(text("SELECT current_schema()")).scalar_one()
             found = {r[0] for r in conn.execute(text(
                 "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"))}
-        assert current.startswith(SCHEMA_PREFIX) and {"documents", "chunks", "chunk_embeddings", "alembic_version"} <= found, found
+        assert current.startswith(SCHEMA_PREFIX) and {"users", "documents", "chunks", "chunk_embeddings", "alembic_version"} <= found, found
         yield eng
 
 
@@ -53,7 +53,7 @@ def session(engine):
     with Session(engine) as s:
         yield s
         s.rollback()
-        s.execute(text("TRUNCATE documents CASCADE"))
+        s.execute(text("TRUNCATE users, documents CASCADE"))
         s.commit()
 
 
@@ -88,6 +88,123 @@ def test_models_match_migration_no_drift(engine):
     assert diff == []
 
 
+def test_ownership_columns_are_nullable_for_legacy_rows(session):
+    session.add(Document(file_id="legacy", root_file_id="legacy", name="legacy.txt", source_path="",
+                         source_type="txt", size_bytes=0, sha256="", status="indexed", depth=0, chunk_count=0))
+    session.add(Chunk(title="legacy", number="", text="old row"))
+    session.commit()
+    assert session.execute(select(func.count()).select_from(Document).where(Document.owner_id.is_(None))).scalar_one() == 1
+    assert session.execute(select(func.count()).select_from(Chunk).where(Chunk.owner_id.is_(None))).scalar_one() == 1
+
+
+def _current_revision(engine):
+    with engine.connect() as conn:
+        return MigrationContext.configure(conn).get_current_revision()
+
+
+def test_upgrade_from_0001_to_0002():
+    with schema_engine(migrate=False) as eng:
+        run_migrations(eng, "0001_initial")
+        assert _current_revision(eng) == "0001_initial"
+
+        run_migrations(eng, "head")
+        assert _current_revision(eng) == "0002_multi_user_foundation"
+        with eng.connect() as conn:
+            assert conn.execute(text(
+                "SELECT 1 FROM information_schema.tables "
+                "WHERE table_schema = current_schema() AND table_name = 'users'"
+            )).scalar_one() == 1
+            assert conn.execute(text(
+                "SELECT is_nullable FROM information_schema.columns "
+                "WHERE table_schema = current_schema() AND table_name = 'documents' "
+                "AND column_name = 'owner_id'"
+            )).scalar_one() == "YES"
+
+
+def test_downgrade_from_0002_to_0001():
+    with schema_engine() as eng:
+        command.downgrade(alembic_config(eng), "0001_initial")
+        assert _current_revision(eng) == "0001_initial"
+        with eng.connect() as conn:
+            assert conn.execute(text(
+                "SELECT count(*) FROM information_schema.tables "
+                "WHERE table_schema = current_schema() AND table_name = 'users'"
+            )).scalar_one() == 0
+            assert conn.execute(text(
+                "SELECT count(*) FROM information_schema.columns "
+                "WHERE table_schema = current_schema() AND table_name IN ('documents', 'chunks') "
+                "AND column_name = 'owner_id'"
+            )).scalar_one() == 0
+
+
+def test_owned_document_and_chunk_insertion(session):
+    user = User(email="owner@example.com", password_hash="hash")
+    session.add(user)
+    session.flush()
+
+    doc = make_doc(owner_id=user.id)
+    chunk = add_chunk(session, doc, 0, "owned", owner_id=user.id)
+    session.add(doc)
+    session.commit()
+
+    assert session.get(Document, doc.file_id).owner_id == user.id
+    assert session.get(Chunk, chunk.id).owner_id == user.id
+
+
+def test_composite_owner_file_fk_rejects_mismatch(session):
+    owner = User(email="owner@example.com", password_hash="hash")
+    other = User(email="other@example.com", password_hash="hash")
+    session.add_all([owner, other])
+    session.flush()
+    doc = make_doc(owner_id=owner.id)
+    session.add(doc)
+    session.flush()
+
+    bad_chunk = Chunk(file_id=doc.file_id, root_file_id=doc.root_file_id,
+                      chunk_key="mismatch", title="t", number="n", text="bad",
+                      owner_id=other.id)
+    session.add(bad_chunk)
+    with pytest.raises(IntegrityError):
+        session.commit()
+    session.rollback()
+
+
+def test_user_delete_sets_owned_rows_null(session):
+    user = User(email="delete@example.com", password_hash="hash")
+    session.add(user)
+    session.flush()
+    doc = make_doc(owner_id=user.id)
+    chunk = add_chunk(session, doc, 0, "owned", owner_id=user.id)
+    session.add(doc)
+    session.commit()
+
+    session.delete(session.get(User, user.id))
+    session.commit()
+    assert session.get(Document, doc.file_id).owner_id is None
+    assert session.get(Chunk, chunk.id).owner_id is None
+
+
+def test_migration_roles_require_create_role_and_are_idempotent():
+    with schema_engine(migrate=False) as eng:
+        with eng.connect() as conn:
+            can_create_roles = conn.execute(text(
+                "SELECT rolcreaterole FROM pg_roles WHERE rolname = current_user"
+            )).scalar_one()
+        assert can_create_roles, "the migration role must have CREATEROLE"
+
+        run_migrations(eng, "0001_initial")
+        run_migrations(eng, "head")
+        command.downgrade(alembic_config(eng), "0001_initial")
+        run_migrations(eng, "head")
+
+        with eng.connect() as conn:
+            roles = set(conn.execute(text(
+                "SELECT rolname FROM pg_roles "
+                "WHERE rolname IN ('contextvault_owner', 'contextvault_app')"
+            )).scalars())
+        assert roles == {"contextvault_owner", "contextvault_app"}
+
+
 def test_expected_indexes_present(engine, session):
     rows = session.execute(text(
         "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = current_schema()")).all()
@@ -108,8 +225,12 @@ def test_insert_and_record_round_trip_with_jsonb(session):
     record = row.to_record()
     assert record["locator"] == {"page_start": 2, "section": "Intro"}
     assert record["chunk_key"] == f"{'a' * 32}:0" and record["source_type"] == "pdf"
-    assert session.execute(select(func.count()).select_from(Document).where(
-        Chunk.locator["page_start"].astext == "2").join(Chunk)).scalar_one() == 1
+    assert session.execute(
+        select(func.count())
+        .select_from(Document)
+        .join(Chunk, Chunk.file_id == Document.file_id)
+        .where(Chunk.locator["page_start"].astext == "2")
+    ).scalar_one() == 1
 
 
 def test_documents_round_trip_manifest_dict(session):
@@ -213,3 +334,5 @@ def test_downgrade_then_upgrade(engine):
     assert not check_database(engine).ok and check_database(engine).missing_tables
     run_migrations(engine)
     assert check_database(engine).ok
+
+
