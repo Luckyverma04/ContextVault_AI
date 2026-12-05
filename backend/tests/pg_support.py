@@ -26,6 +26,17 @@ from tests.conftest import fake_embed
 SCHEMA_PREFIX = "cv_test_"
 _TABLES = ("users", "documents", "chunks", "chunk_embeddings", "alembic_version")
 
+# Neon is a remote server: idle TCP connections get dropped ("server closed the connection
+# unexpectedly"). Keepalives + a short pool_recycle keep pooled connections healthy.
+_CONNECT_ARGS = {
+    "prepare_threshold": None,
+    "connect_timeout": 30,
+    "keepalives": 1,
+    "keepalives_idle": 20,
+    "keepalives_interval": 10,
+    "keepalives_count": 5,
+}
+
 TEST_URL = os.getenv("TEST_DATABASE_URL", "").strip()
 REQUIRE_PG = os.getenv("REQUIRE_PG_TESTS", "").strip() == "1"
 RUN_PG = bool(TEST_URL) or REQUIRE_PG
@@ -129,7 +140,8 @@ def _make_engine(url: str, schema: str):
     base_engine = create_engine(
         url,
         pool_pre_ping=True,
-        connect_args={"prepare_threshold": None},
+        pool_recycle=120,
+        connect_args=dict(_CONNECT_ARGS),
     )
 
     @event.listens_for(base_engine, "connect")
@@ -183,7 +195,8 @@ def schema_engine(migrate: bool = True):
     admin = create_engine(
         url,
         pool_pre_ping=True,
-        connect_args={"prepare_threshold": None},
+        pool_recycle=120,
+        connect_args=dict(_CONNECT_ARGS),
     )
 
     with admin.begin() as conn:

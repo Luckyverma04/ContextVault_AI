@@ -98,8 +98,16 @@ def test_ownership_columns_are_nullable_for_legacy_rows(session):
 
 
 def _current_revision(engine):
-    with engine.connect() as conn:
-        return MigrationContext.configure(conn).get_current_revision()
+    from sqlalchemy.exc import OperationalError
+
+    for attempt in range(3):  # remote Neon can drop an idle pooled connection; retry on a fresh one
+        try:
+            with engine.connect() as conn:
+                return MigrationContext.configure(conn).get_current_revision()
+        except OperationalError:
+            engine.dispose()
+            if attempt == 2:
+                raise
 
 
 def test_upgrade_from_0001_to_0002():

@@ -21,26 +21,31 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def _ensure_roles() -> None:
-    """Create inert role principals without granting application privileges yet."""
-    op.execute(
-        """
-        DO $$
-        BEGIN
-            IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'contextvault_owner') THEN
-                CREATE ROLE contextvault_owner NOLOGIN;
-            END IF;
-            IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'contextvault_app') THEN
-                CREATE ROLE contextvault_app NOLOGIN;
-            END IF;
-        END
-        $$;
-        """
-    )
+    """Create inert role principals without granting application privileges yet.
+
+    Roles are cluster-wide. If the migration role lacks CREATEROLE the migration continues
+    with a NOTICE instead of failing; the roles can then be created by an administrator.
+    """
+    for role in ("contextvault_owner", "contextvault_app"):
+        op.execute(
+            f"""
+            DO $$
+            BEGIN
+                IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN
+                    CREATE ROLE {role} NOLOGIN;
+                END IF;
+            EXCEPTION
+                WHEN insufficient_privilege THEN
+                    RAISE NOTICE 'could not create role {role}: insufficient privilege';
+            END
+            $$
+            """
+        )
 
 
 def upgrade() -> None:
     _ensure_roles()
-    op.execute("CREATE EXTENSION IF NOT EXISTS pgcrypto")
+    # gen_random_uuid() is built into PostgreSQL 13+; no pgcrypto extension is needed.
 
     op.create_table(
         "users",

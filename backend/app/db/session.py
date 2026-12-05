@@ -67,7 +67,15 @@ def create_db_engine(settings: Optional[Settings] = None) -> Engine:
         "pool_pre_ping": settings.db_pool_pre_ping,
         # prepare_threshold=None disables server-side prepared statements, which break behind
         # PgBouncer in transaction mode (e.g. Neon's pooled "-pooler" endpoint).
-        "connect_args": {"connect_timeout": settings.db_connect_timeout, "prepare_threshold": None},
+        "connect_args": {
+            "connect_timeout": settings.db_connect_timeout,
+            "prepare_threshold": None,
+            # TCP keepalives stop remote servers (Neon) from silently dropping idle connections.
+            "keepalives": 1,
+            "keepalives_idle": 30,
+            "keepalives_interval": 10,
+            "keepalives_count": 5,
+        },
     }
     if settings.db_pool_size <= 0:
         kwargs["poolclass"] = NullPool
