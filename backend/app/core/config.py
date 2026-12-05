@@ -99,6 +99,12 @@ class Settings:
     db_connect_timeout: int = 10     # seconds to wait when opening a connection
     db_echo: bool = False            # log every SQL statement (debugging only)
 
+    # Authentication. The secret is mandatory when authentication is enabled and is never repr'd.
+    auth_jwt_secret: Optional[str] = field(default=None, repr=False)
+    auth_access_ttl_seconds: int = 900
+    auth_max_login_failures: int = 5
+    auth_lock_seconds: int = 300
+
     @property
     def use_postgres(self) -> bool:
         return self.storage_backend == "postgres"
@@ -152,6 +158,10 @@ def get_settings() -> Settings:
         db_pool_pre_ping=_env_bool("DB_POOL_PRE_PING", Settings.db_pool_pre_ping),
         db_connect_timeout=int(_env("DB_CONNECT_TIMEOUT", str(Settings.db_connect_timeout))),
         db_echo=_env_bool("DB_ECHO", Settings.db_echo),
+        auth_jwt_secret=os.getenv("AUTH_JWT_SECRET", "").strip() or None,
+        auth_access_ttl_seconds=int(_env("AUTH_ACCESS_TTL_SECONDS", str(Settings.auth_access_ttl_seconds))),
+        auth_max_login_failures=int(_env("AUTH_MAX_LOGIN_FAILURES", str(Settings.auth_max_login_failures))),
+        auth_lock_seconds=int(_env("AUTH_LOCK_SECONDS", str(Settings.auth_lock_seconds))),
         videos_dir=_env_path("VIDEOS_DIR", Settings.videos_dir),
         audios_dir=_env_path("AUDIOS_DIR", Settings.audios_dir),
         transcripts_dir=_env_path("TRANSCRIPTS_DIR", Settings.transcripts_dir),
