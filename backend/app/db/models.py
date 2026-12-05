@@ -78,6 +78,9 @@ class User(Base):
     is_admin: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=sql_text("false")
     )
+    token_version: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=sql_text("0"))
+    failed_login_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=sql_text("0"))
+    locked_until: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
     )
@@ -90,6 +93,8 @@ class User(Base):
 
     __table_args__ = (
         UniqueConstraint("email", name="uq_users_email"),
+        CheckConstraint("token_version >= 0", name="ck_users_token_version_nonnegative"),
+        CheckConstraint("failed_login_count >= 0", name="ck_users_failed_login_count_nonnegative"),
         Index("ix_users_email", "email"),
     )
 

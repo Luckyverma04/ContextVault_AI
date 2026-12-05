@@ -127,7 +127,7 @@ def test_cli_without_database_url_exits_2(monkeypatch, capsys):
 # ---- migrations (offline: no database) ---------------------------------------------------
 def test_single_linear_migration_head():
     script = ScriptDirectory.from_config(alembic_config())
-    assert len(script.get_heads()) == 1 and head_revision() == "0002_multi_user_foundation"
+    assert len(script.get_heads()) == 1 and head_revision() == "0003_authentication_state"
 
 
 def test_offline_migration_sql_contains_extension_vector_and_indexes():
