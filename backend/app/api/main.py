@@ -2,15 +2,19 @@
 from __future__ import annotations
 
 from typing import Annotated
+import uuid
 
 from fastapi import Depends, FastAPI, HTTPException, status
 from pydantic import BaseModel
+from sqlalchemy import select
 
 from app.api.auth import get_current_user, get_db_session, require_admin
 from app.auth.security import AuthenticationError, JWTCodec
 from app.auth.service import AuthService
 from app.core.config import Settings, get_settings
 from app.db.models import User
+from app.db.models import Conversation
+from app.services.history import add_message, record_audit
 from sqlalchemy.orm import Session
 
 app = FastAPI(title="ContextVault AI API")
@@ -24,6 +28,24 @@ class LoginRequest(BaseModel):
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
+
+
+class ConversationCreate(BaseModel):
+    title: str = "New conversation"
+
+
+class MessageCreate(BaseModel):
+    content: str
+
+
+def _conversation_for_user(session: Session, conversation_id, user: User) -> Conversation:
+    statement = select(Conversation).where(Conversation.id == conversation_id)
+    if not user.is_admin:
+        statement = statement.where(Conversation.owner_id == user.id)
+    conversation = session.execute(statement).scalar_one_or_none()
+    if conversation is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found.")
+    return conversation
 
 
 def _service(settings: Settings) -> AuthService:
@@ -43,7 +65,16 @@ def login(
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> TokenResponse:
     try:
-        token = _service(settings).authenticate(session, payload.email, payload.password)
+        auth = _service(settings)
+        token = auth.authenticate(session, payload.email, payload.password)
+        actor_id = uuid.UUID(auth.jwt.decode(token).subject)
+        record_audit(
+            session,
+            actor_user_id=actor_id,
+            action="auth.login",
+            resource_type="user",
+            metadata={"email_present": bool(payload.email.strip())},
+        )
         session.commit()
     except AuthenticationError:
         session.rollback()
@@ -62,3 +93,75 @@ def me(user: Annotated[User, Depends(get_current_user)]) -> dict[str, object]:
 @app.get("/admin/me")
 def admin_me(user: Annotated[User, Depends(require_admin)]) -> dict[str, object]:
     return {"id": str(user.id), "email": user.email, "is_admin": user.is_admin}
+
+
+@app.post("/conversations")
+def create_conversation(
+    payload: ConversationCreate,
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+) -> dict[str, object]:
+    title = payload.title.strip() or "New conversation"
+    conversation = Conversation(owner_id=user.id, title=title)
+    session.add(conversation)
+    session.flush()
+    record_audit(
+        session,
+        actor_user_id=user.id,
+        action="conversation.created",
+        resource_type="conversation",
+        resource_id=str(conversation.id),
+    )
+    session.commit()
+    return {"id": str(conversation.id), "title": conversation.title}
+
+
+@app.get("/conversations")
+def list_conversations(
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+) -> list[dict[str, object]]:
+    statement = select(Conversation).order_by(Conversation.updated_at.desc())
+    if not user.is_admin:
+        statement = statement.where(Conversation.owner_id == user.id)
+    return [
+        {"id": str(item.id), "title": item.title, "owner_id": str(item.owner_id) if item.owner_id else None}
+        for item in session.execute(statement).scalars()
+    ]
+
+
+@app.get("/conversations/{conversation_id}/messages")
+def list_messages(
+    conversation_id: uuid.UUID,
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+) -> list[dict[str, object]]:
+    conversation = _conversation_for_user(session, conversation_id, user)
+    return [
+        {"id": item.id, "role": item.role, "content": item.content, "citations": item.citations}
+        for item in conversation.messages
+    ]
+
+
+@app.post("/conversations/{conversation_id}/messages")
+def create_message(
+    conversation_id: uuid.UUID,
+    payload: MessageCreate,
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+) -> dict[str, object]:
+    conversation = _conversation_for_user(session, conversation_id, user)
+    try:
+        message = add_message(session, conversation, role="user", content=payload.content)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from None
+    record_audit(
+        session,
+        actor_user_id=user.id,
+        action="message.created",
+        resource_type="conversation",
+        resource_id=str(conversation.id),
+        metadata={"role": message.role, "content_length": len(message.content)},
+    )
+    session.commit()
+    return {"id": message.id, "role": message.role, "content": message.content, "citations": message.citations}
