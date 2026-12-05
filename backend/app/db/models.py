@@ -99,6 +99,81 @@ class User(Base):
     )
 
 
+class Conversation(Base):
+    """A user's persisted question-and-answer history."""
+
+    __tablename__ = "conversations"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=sql_text("gen_random_uuid()")
+    )
+    owner_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", name="fk_conversations_owner_id_users", ondelete="SET NULL"), nullable=True
+    )
+    title: Mapped[str] = mapped_column(Text, nullable=False, default="New conversation", server_default="New conversation")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now(), onupdate=_utcnow
+    )
+
+    messages: Mapped[list["Message"]] = relationship(back_populates="conversation", cascade="all, delete-orphan")
+
+    __table_args__ = (Index("ix_conversations_owner_id", "owner_id"),)
+
+
+class Message(Base):
+    """One persisted user question or assistant answer."""
+
+    __tablename__ = "messages"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("conversations.id", name="fk_messages_conversation_id", ondelete="CASCADE"), nullable=False
+    )
+    role: Mapped[str] = mapped_column(String(16), nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    citations: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default=sql_text("'[]'::jsonb"))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+    conversation: Mapped[Conversation] = relationship(back_populates="messages")
+
+    __table_args__ = (
+        CheckConstraint("role IN ('user', 'assistant', 'system')", name="ck_messages_role"),
+        Index("ix_messages_conversation_created_at", "conversation_id", "created_at"),
+    )
+
+
+class AuditEvent(Base):
+    """Privacy-safe activity footprint; never store passwords, tokens, or raw file content here."""
+
+    __tablename__ = "audit_events"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    actor_user_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", name="fk_audit_events_actor_user_id_users", ondelete="SET NULL"), nullable=True
+    )
+    action: Mapped[str] = mapped_column(String(64), nullable=False)
+    resource_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    resource_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    details: Mapped[dict] = mapped_column(
+        "metadata", JSONB, nullable=False, default=dict, server_default=sql_text("'{}'::jsonb")
+    )
+    request_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint("length(trim(action)) > 0", name="ck_audit_events_action_nonempty"),
+        Index("ix_audit_events_actor_created_at", "actor_user_id", "created_at"),
+        Index("ix_audit_events_resource", "resource_type", "resource_id"),
+    )
+
+
 class Document(Base):
     """One file known to the system (a root upload or an extracted child); mirrors `FileNode`."""
 

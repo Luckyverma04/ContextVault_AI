@@ -301,6 +301,19 @@ def cmd_user_revoke(args, settings) -> int:
     return 0
 
 
+def cmd_user_admin(args, settings) -> int:
+    engine, factory = _user_session(settings)
+    try:
+        with factory() as session:
+            user = _find_user(session, args.email)
+            user.is_admin = args.grant
+            session.commit()
+            print(f"{user.email}: {'administrator' if args.grant else 'regular user'}.")
+    finally:
+        engine.dispose()
+    return 0
+
+
 def cmd_login(args, settings) -> int:
     auth = _auth_service(settings)
     engine, factory = _user_session(settings)
@@ -372,6 +385,14 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("user-revoke", help="revoke all access tokens for a user")
     p.add_argument("email")
     p.set_defaults(func=cmd_user_revoke)
+
+    p = sub.add_parser("user-grant-admin", help="grant administrator status to a user")
+    p.add_argument("email")
+    p.set_defaults(func=cmd_user_admin, grant=True)
+
+    p = sub.add_parser("user-revoke-admin", help="remove administrator status from a user")
+    p.add_argument("email")
+    p.set_defaults(func=cmd_user_admin, grant=False)
 
     p = sub.add_parser("login", help="log in interactively and print a JWT access token")
     p.add_argument("email")
