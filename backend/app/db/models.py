@@ -1,9 +1,3 @@
-. : AuthorizationManager check failed.
-At line:1 char:3
-+ . 'C:\Users\Lucky\OneDrive\Documents\WindowsPowerShell\profile.ps1'
-+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-    + CategoryInfo          : SecurityError: (:) [], PSSecurityException
-    + FullyQualifiedErrorId : UnauthorizedAccess
 """SQLAlchemy models: documents, chunks and chunk embeddings.
 
 `Chunk.to_record()` / `Chunk.from_record()` round-trip the exact chunk record dict the file

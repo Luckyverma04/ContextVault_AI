@@ -1,9 +1,3 @@
-. : AuthorizationManager check failed.
-At line:1 char:3
-+ . 'C:\Users\Lucky\OneDrive\Documents\WindowsPowerShell\profile.ps1'
-+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-    + CategoryInfo          : SecurityError: (:) [], PSSecurityException
-    + FullyQualifiedErrorId : UnauthorizedAccess
 """Add the Phase 4A-1 multi-user database foundation.
 
 Ownership is deliberately nullable in this migration. Existing documents and chunks
