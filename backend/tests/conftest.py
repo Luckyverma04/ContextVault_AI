@@ -1,8 +1,19 @@
+. : AuthorizationManager check failed.
+At line:1 char:3
++ . 'C:\Users\Lucky\OneDrive\Documents\WindowsPowerShell\profile.ps1'
++   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : SecurityError: (:) [], PSSecurityException
+    + FullyQualifiedErrorId : UnauthorizedAccess
+import os
 import re
 import zlib
 
 import numpy as np
 import pytest
+
+# Tests must never inherit a database URL from the repository's developer .env.
+# Individual PostgreSQL integration runs must provide TEST_DATABASE_URL explicitly.
+os.environ.setdefault("PYTHON_DOTENV_DISABLED", "true")
 
 from app.core.config import Settings
 
@@ -32,3 +43,4 @@ def fake_embed(texts, settings=None, dim=256):
 
 def fake_embed_query(text, settings=None):
     return fake_embed([text], settings)[0]
+
