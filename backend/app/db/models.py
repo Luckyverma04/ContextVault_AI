@@ -130,7 +130,8 @@ class Document(Base):
     )
 
     chunks: Mapped[list["Chunk"]] = relationship(
-        back_populates="document", cascade="all, delete-orphan", passive_deletes=True
+        back_populates="document", cascade="all, delete-orphan", passive_deletes=True,
+        foreign_keys="Chunk.file_id",
     )
     owner: Mapped[Optional[User]] = relationship(back_populates="documents", viewonly=True)
 
@@ -238,7 +239,7 @@ class Chunk(Base):
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
     )
 
-    document: Mapped[Optional[Document]] = relationship(back_populates="chunks")
+    document: Mapped[Optional[Document]] = relationship(back_populates="chunks", foreign_keys=[file_id])
     owner: Mapped[Optional[User]] = relationship(back_populates="chunks", viewonly=True)
     embedding: Mapped[Optional["ChunkEmbedding"]] = relationship(
         back_populates="chunk", cascade="all, delete-orphan", passive_deletes=True, uselist=False
@@ -249,6 +250,9 @@ class Chunk(Base):
         UniqueConstraint("chunk_key", name="uq_chunks_chunk_key"),
         ForeignKeyConstraint(
             ["owner_id"], ["users.id"], name="fk_chunks_owner_id_users", ondelete="SET NULL"
+        ),
+        ForeignKeyConstraint(
+            ["file_id"], ["documents.file_id"], name="fk_chunks_file_id_documents", ondelete="CASCADE"
         ),
         ForeignKeyConstraint(
             ["owner_id", "file_id"],
@@ -355,4 +359,5 @@ class ChunkEmbedding(Base):
     @validates("embedding")
     def _validate_embedding(self, _key: str, value: Any) -> list[float]:
         return validate_embedding(value)
+
 

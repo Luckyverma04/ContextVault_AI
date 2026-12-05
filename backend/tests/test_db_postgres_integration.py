@@ -1,9 +1,3 @@
-. : AuthorizationManager check failed.
-At line:1 char:3
-+ . 'C:\Users\Lucky\OneDrive\Documents\WindowsPowerShell\profile.ps1'
-+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-    + CategoryInfo          : SecurityError: (:) [], PSSecurityException
-    + FullyQualifiedErrorId : UnauthorizedAccess
 """Integration tests against a real PostgreSQL + pgvector database.
 
 Skipped unless TEST_DATABASE_URL is set (set REQUIRE_PG_TESTS=1 to make a missing URL an error instead).
@@ -59,7 +53,7 @@ def session(engine):
     with Session(engine) as s:
         yield s
         s.rollback()
-        s.execute(text("TRUNCATE documents CASCADE"))
+        s.execute(text("TRUNCATE users, documents CASCADE"))
         s.commit()
 
 
@@ -231,8 +225,12 @@ def test_insert_and_record_round_trip_with_jsonb(session):
     record = row.to_record()
     assert record["locator"] == {"page_start": 2, "section": "Intro"}
     assert record["chunk_key"] == f"{'a' * 32}:0" and record["source_type"] == "pdf"
-    assert session.execute(select(func.count()).select_from(Document).where(
-        Chunk.locator["page_start"].astext == "2").join(Chunk)).scalar_one() == 1
+    assert session.execute(
+        select(func.count())
+        .select_from(Document)
+        .join(Chunk, Chunk.file_id == Document.file_id)
+        .where(Chunk.locator["page_start"].astext == "2")
+    ).scalar_one() == 1
 
 
 def test_documents_round_trip_manifest_dict(session):

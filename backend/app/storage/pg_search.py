@@ -1,9 +1,8 @@
 
 """pgvector similarity search for `ask` (Stage 3).
 
-PostgreSQL search excludes legacy chunks without a file_id. This prevents
-legacy-imported video chunks from appearing alongside their re-ingested
-PostgreSQL document chunks.
+PostgreSQL search includes legacy chunks without a file_id. Their record shape
+is preserved by `search_record` so imported video history remains searchable.
 """
 from __future__ import annotations
 
@@ -65,8 +64,6 @@ class PgSearchIndex:
         """Verify the database is usable and has searchable chunks."""
         store._ensure_ready()
         titles: list[str] = []
-        searchable = m.Chunk.file_id.is_not(None)
-
         with store._db("opening the search index") as s:
             store._check_single_model(s)
 
@@ -77,7 +74,6 @@ class PgSearchIndex:
                     m.ChunkEmbedding,
                     m.ChunkEmbedding.chunk_pk == m.Chunk.id,
                 )
-                .where(searchable)
             )
 
             total_all = s.execute(base_query).scalar_one()
@@ -97,7 +93,6 @@ class PgSearchIndex:
                                     m.ChunkEmbedding,
                                     m.ChunkEmbedding.chunk_pk == m.Chunk.id,
                                 )
-                                .where(searchable)
                                 .order_by(m.Chunk.title)
                                 .limit(11)
                             ).scalars()
@@ -109,7 +104,7 @@ class PgSearchIndex:
 
         if total_all == 0:
             raise StorageError(
-                "The PostgreSQL database has no searchable chunks yet. "
+                "The PostgreSQL database has no indexed chunks yet. "
                 "Add data with `python -m app.cli ingest <files>`, "
                 "`python -m app.cli embed`, or "
                 "`python -m app.cli import-index`."
@@ -158,7 +153,6 @@ class PgSearchIndex:
                 m.ChunkEmbedding,
                 m.ChunkEmbedding.chunk_pk == m.Chunk.id,
             )
-            .where(m.Chunk.file_id.is_not(None))
             .order_by(distance, m.Chunk.id)
             .limit(top_k)
         )
@@ -190,3 +184,4 @@ class PgSearchIndex:
             ]
 
         return [hit for hit in hits if hit.score >= min_score]
+
