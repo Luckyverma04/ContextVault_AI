@@ -115,7 +115,7 @@ def test_upgrade_from_0001_to_0002():
         run_migrations(eng, "0001_initial")
         assert _current_revision(eng) == "0001_initial"
 
-        run_migrations(eng, "head")
+        run_migrations(eng, "0002_multi_user_foundation")
         assert _current_revision(eng) == "0002_multi_user_foundation"
         with eng.connect() as conn:
             assert conn.execute(text(

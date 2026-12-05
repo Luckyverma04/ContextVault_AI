@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import getpass
 import sys
 from pathlib import Path
 
@@ -181,6 +182,141 @@ def cmd_db_health(args, settings) -> int:
         return 1
 
 
+def _auth_service(settings) -> AuthService:
+    from app.auth.security import JWTCodec
+    from app.auth.service import AuthService
+
+    if not settings.auth_jwt_secret:
+        raise ValueError("AUTH_JWT_SECRET must be set before using authentication commands.")
+    return AuthService(
+        JWTCodec(settings.auth_jwt_secret, ttl_seconds=settings.auth_access_ttl_seconds),
+        max_failures=settings.auth_max_login_failures,
+        lock_seconds=settings.auth_lock_seconds,
+    )
+
+
+def _user_session(settings):
+    from app.db.session import create_db_engine, create_session_factory
+
+    if settings.storage_backend != "postgres":
+        raise ValueError("User commands require STORAGE_BACKEND=postgres.")
+    engine = create_db_engine(settings)
+    return engine, create_session_factory(engine)
+
+
+def _prompt_password(confirm: bool = False) -> str:
+    password = getpass.getpass("Password: ")
+    if not password:
+        raise ValueError("Password must not be empty.")
+    if confirm and password != getpass.getpass("Repeat password: "):
+        raise ValueError("Passwords do not match.")
+    return password
+
+
+def cmd_user_create(args, settings) -> int:
+    from app.auth.security import PasswordHasher
+    from app.db.models import User
+    from sqlalchemy.exc import IntegrityError
+
+    _auth_service(settings)  # Validate the signing configuration before changing the DB.
+    engine, factory = _user_session(settings)
+    try:
+        email = args.email.strip().lower()
+        if not email or "@" not in email:
+            raise ValueError("A valid email address is required.")
+        password = _prompt_password(confirm=True)
+        user = User(email=email, password_hash=PasswordHasher().hash(password), is_admin=args.admin)
+        with factory() as session:
+            session.add(user)
+            try:
+                session.commit()
+            except IntegrityError:
+                session.rollback()
+                raise ValueError("A user with that email already exists.") from None
+            print(f"Created user {user.email} ({user.id}).")
+            if user.is_admin:
+                print("Granted administrator access.")
+    finally:
+        engine.dispose()
+    return 0
+
+
+def _find_user(session, email: str) -> User:
+    from app.db.models import User
+    from sqlalchemy import func, select
+
+    normalized = email.strip().lower()
+    user = session.execute(select(User).where(func.lower(User.email) == normalized)).scalar_one_or_none()
+    if user is None:
+        raise ValueError("User not found.")
+    return user
+
+
+def cmd_user_list(args, settings) -> int:
+    from app.db.models import User
+    from sqlalchemy import select
+
+    engine, factory = _user_session(settings)
+    try:
+        with factory() as session:
+            users = session.execute(select(User).order_by(User.email)).scalars()
+            for user in users:
+                state = "active" if user.is_active else "disabled"
+                role = "admin" if user.is_admin else "user"
+                print(f"{user.id}  {user.email}  {state}  {role}")
+    finally:
+        engine.dispose()
+    return 0
+
+
+def cmd_user_status(args, settings) -> int:
+    from app.auth.service import AuthService
+
+    engine, factory = _user_session(settings)
+    try:
+        with factory() as session:
+            user = _find_user(session, args.email)
+            user.is_active = args.enabled
+            if not args.enabled:
+                AuthService.revoke_all_tokens(user)
+            session.commit()
+            print(f"{user.email}: {'enabled' if args.enabled else 'disabled'}.")
+    finally:
+        engine.dispose()
+    return 0
+
+
+def cmd_user_revoke(args, settings) -> int:
+    from app.auth.service import AuthService
+
+    engine, factory = _user_session(settings)
+    try:
+        with factory() as session:
+            user = _find_user(session, args.email)
+            AuthService.revoke_all_tokens(user)
+            session.commit()
+            print(f"Revoked all tokens for {user.email}.")
+    finally:
+        engine.dispose()
+    return 0
+
+
+def cmd_login(args, settings) -> int:
+    auth = _auth_service(settings)
+    engine, factory = _user_session(settings)
+    try:
+        with factory() as session:
+            token = auth.authenticate(session, args.email, _prompt_password())
+            session.commit()
+            if args.show_token:
+                print(token)
+            else:
+                print("Login successful. Access token generated; it was hidden for your safety.")
+    finally:
+        engine.dispose()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="contextvault", description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -215,6 +351,32 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("db-health", help="check PostgreSQL connection, pgvector and migrations").set_defaults(
         func=cmd_db_health
     )
+
+    p = sub.add_parser("user-create", help="create a PostgreSQL user interactively")
+    p.add_argument("email")
+    p.add_argument("--admin", action="store_true", help="grant administrator status")
+    p.set_defaults(func=cmd_user_create)
+
+    sub.add_parser("user-list", help="list PostgreSQL users").set_defaults(func=cmd_user_list)
+
+    p = sub.add_parser("user-enable", help="enable a PostgreSQL user")
+    p.add_argument("email")
+    p.set_defaults(func=lambda args, settings: cmd_user_status(args, settings))
+    p.set_defaults(enabled=True)
+
+    p = sub.add_parser("user-disable", help="disable a PostgreSQL user and revoke tokens")
+    p.add_argument("email")
+    p.set_defaults(func=lambda args, settings: cmd_user_status(args, settings))
+    p.set_defaults(enabled=False)
+
+    p = sub.add_parser("user-revoke", help="revoke all access tokens for a user")
+    p.add_argument("email")
+    p.set_defaults(func=cmd_user_revoke)
+
+    p = sub.add_parser("login", help="log in interactively and print a JWT access token")
+    p.add_argument("email")
+    p.add_argument("--show-token", action="store_true", help="print the JWT (avoid sharing it)")
+    p.set_defaults(func=cmd_login)
     return parser
 
 
