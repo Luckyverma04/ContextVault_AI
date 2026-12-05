@@ -1,9 +1,3 @@
-. : AuthorizationManager check failed.
-At line:1 char:3
-+ . 'C:\Users\Lucky\OneDrive\Documents\WindowsPowerShell\profile.ps1'
-+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-    + CategoryInfo          : SecurityError: (:) [], PSSecurityException
-    + FullyQualifiedErrorId : UnauthorizedAccess
 import os
 import re
 import zlib
@@ -43,4 +37,3 @@ def fake_embed(texts, settings=None, dim=256):
 
 def fake_embed_query(text, settings=None):
     return fake_embed([text], settings)[0]
-

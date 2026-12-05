@@ -1,9 +1,3 @@
-. : AuthorizationManager check failed.
-At line:1 char:3
-+ . 'C:\Users\Lucky\OneDrive\Documents\WindowsPowerShell\profile.ps1'
-+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-    + CategoryInfo          : SecurityError: (:) [], PSSecurityException
-    + FullyQualifiedErrorId : UnauthorizedAccess
 """Integration tests against a real PostgreSQL + pgvector database.
 
 Skipped unless TEST_DATABASE_URL is set (set REQUIRE_PG_TESTS=1 to make a missing URL an error instead).
@@ -336,5 +330,4 @@ def test_downgrade_then_upgrade(engine):
     assert not check_database(engine).ok and check_database(engine).missing_tables
     run_migrations(engine)
     assert check_database(engine).ok
-
 
