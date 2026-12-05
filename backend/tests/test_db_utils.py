@@ -127,7 +127,7 @@ def test_cli_without_database_url_exits_2(monkeypatch, capsys):
 # ---- migrations (offline: no database) ---------------------------------------------------
 def test_single_linear_migration_head():
     script = ScriptDirectory.from_config(alembic_config())
-    assert len(script.get_heads()) == 1 and head_revision() == "0001_initial"
+    assert len(script.get_heads()) == 1 and head_revision() == "0002_multi_user_foundation"
 
 
 def test_offline_migration_sql_contains_extension_vector_and_indexes():
@@ -142,6 +142,7 @@ def test_offline_migration_sql_contains_extension_vector_and_indexes():
     assert "VECTOR(1024)" in sql.upper()
     assert "USING hnsw (embedding vector_cosine_ops)" in sql
     assert "USING gin (text_search)" in sql
+    assert "CREATE TABLE users" in sql
     assert "CREATE TABLE documents" in sql and "CREATE TABLE chunks" in sql and "CREATE TABLE chunk_embeddings" in sql
 
 
@@ -154,3 +155,4 @@ def test_programmatic_migration_does_not_clobber_logging():
     cfg.output_buffer = io.StringIO()
     command.upgrade(cfg, "head", sql=True)
     assert logging.getLogger().handlers == before
+

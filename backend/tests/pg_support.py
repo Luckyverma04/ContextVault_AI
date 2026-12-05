@@ -24,7 +24,7 @@ import pytest
 from tests.conftest import fake_embed
 
 SCHEMA_PREFIX = "cv_test_"
-_TABLES = ("documents", "chunks", "chunk_embeddings", "alembic_version")
+_TABLES = ("users", "documents", "chunks", "chunk_embeddings", "alembic_version")
 
 TEST_URL = os.getenv("TEST_DATABASE_URL", "").strip()
 REQUIRE_PG = os.getenv("REQUIRE_PG_TESTS", "").strip() == "1"
@@ -234,3 +234,4 @@ def schema_engine(migrate: bool = True):
             )
 
         admin.dispose()
+

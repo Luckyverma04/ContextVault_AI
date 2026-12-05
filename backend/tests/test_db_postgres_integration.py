@@ -25,7 +25,7 @@ if RUN_PG:
     from app.db.base import Base
     from app.db.health import check_database
     from app.db.init_db import alembic_config, init_database, run_migrations
-    from app.db.models import Chunk, ChunkEmbedding, Document
+    from app.db.models import Chunk, ChunkEmbedding, Document, User
     from app.db.session import session_scope, create_session_factory
 
 
@@ -44,7 +44,7 @@ def engine():
             current = conn.execute(text("SELECT current_schema()")).scalar_one()
             found = {r[0] for r in conn.execute(text(
                 "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"))}
-        assert current.startswith(SCHEMA_PREFIX) and {"documents", "chunks", "chunk_embeddings", "alembic_version"} <= found, found
+        assert current.startswith(SCHEMA_PREFIX) and {"users", "documents", "chunks", "chunk_embeddings", "alembic_version"} <= found, found
         yield eng
 
 
@@ -86,6 +86,15 @@ def test_models_match_migration_no_drift(engine):
             conn, opts={"compare_type": True, "include_object": lambda o, n, t, r, c: not (t == "table" and n == "alembic_version")})
         diff = compare_metadata(ctx, Base.metadata)
     assert diff == []
+
+
+def test_ownership_columns_are_nullable_for_legacy_rows(session):
+    session.add(Document(file_id="legacy", root_file_id="legacy", name="legacy.txt", source_path="",
+                         source_type="txt", size_bytes=0, sha256="", status="indexed", depth=0, chunk_count=0))
+    session.add(Chunk(title="legacy", number="", text="old row"))
+    session.commit()
+    assert session.execute(select(func.count()).select_from(Document).where(Document.owner_id.is_(None))).scalar_one() == 1
+    assert session.execute(select(func.count()).select_from(Chunk).where(Chunk.owner_id.is_(None))).scalar_one() == 1
 
 
 def test_expected_indexes_present(engine, session):
@@ -213,3 +222,4 @@ def test_downgrade_then_upgrade(engine):
     assert not check_database(engine).ok and check_database(engine).missing_tables
     run_migrations(engine)
     assert check_database(engine).ok
+
