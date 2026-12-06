@@ -90,6 +90,14 @@ class Settings:
     # Storage backend (Phase 3). "file" keeps the Joblib index + JSON manifest and is the default;
     # "postgres" selects PostgreSQL + pgvector. `database_url` is a secret: it is excluded from repr.
     storage_backend: str = "file"
+    object_storage_backend: str = "local"
+    object_storage_path: Path = REPO_ROOT / "uploads"
+    s3_endpoint_url: Optional[str] = field(default=None, repr=False)
+    s3_bucket: Optional[str] = None
+    s3_region: str = "us-east-1"
+    s3_access_key_id: Optional[str] = field(default=None, repr=False)
+    s3_secret_access_key: Optional[str] = field(default=None, repr=False)
+    s3_prefix: str = "contextvault"
     database_url: Optional[str] = field(default=None, repr=False)
     db_pool_size: int = 5            # 0 = no pooling (NullPool), e.g. behind an external pooler
     db_max_overflow: int = 10
@@ -150,6 +158,14 @@ def get_settings() -> Settings:
         top_k=int(_env("TOP_K", str(Settings.top_k))),
         min_score=float(_env("MIN_SCORE", str(Settings.min_score))),
         storage_backend=storage_backend,
+        object_storage_backend=_env("OBJECT_STORAGE_BACKEND", Settings.object_storage_backend).strip().lower(),
+        object_storage_path=_env_path("OBJECT_STORAGE_PATH", Settings.object_storage_path),
+        s3_endpoint_url=os.getenv("S3_ENDPOINT_URL", "").strip() or None,
+        s3_bucket=os.getenv("S3_BUCKET", "").strip() or None,
+        s3_region=_env("S3_REGION", Settings.s3_region),
+        s3_access_key_id=os.getenv("S3_ACCESS_KEY_ID", "").strip() or None,
+        s3_secret_access_key=os.getenv("S3_SECRET_ACCESS_KEY", "").strip() or None,
+        s3_prefix=_env("S3_PREFIX", Settings.s3_prefix).strip("/"),
         database_url=database_url,
         db_pool_size=int(_env("DB_POOL_SIZE", str(Settings.db_pool_size))),
         db_max_overflow=int(_env("DB_MAX_OVERFLOW", str(Settings.db_max_overflow))),

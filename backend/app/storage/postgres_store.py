@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 from contextlib import contextmanager
 from typing import Any, Callable, Iterator, Optional, Sequence
+import uuid
 
 import numpy as np
 from sqlalchemy import delete, func, select
@@ -40,11 +41,12 @@ log = logging.getLogger(__name__)
 class PostgresStore(Store):
     backend_name = "postgres"
 
-    def __init__(self, settings: Settings, engine: Optional[Any] = None):
+    def __init__(self, settings: Settings, engine: Optional[Any] = None, owner_id: Optional[uuid.UUID] = None):
         """`engine` is for tests (a throw-away schema); normally it is built from `DATABASE_URL`."""
         self.settings = settings
         self._owns_engine = engine is None
         self.engine = engine if engine is not None else create_db_engine(settings)
+        self.owner_id = owner_id
         self._factory: sessionmaker[Session] = sessionmaker(bind=self.engine, expire_on_commit=False)
         self._ready = False
 
@@ -169,10 +171,13 @@ class PostgresStore(Store):
         self._ensure_ready()
         with self._db("storing a file") as s:
             self._check_model(s)
-            s.add(m.Document.from_dict(node.to_dict()))
+            document = m.Document.from_dict(node.to_dict())
+            document.owner_id = self.owner_id
+            s.add(document)
             s.flush()  # the document must exist before its chunks (foreign key)
             for chunk, vector in zip(chunks, unit):
                 row = m.Chunk.from_record(chunk.to_record(chunk.ordinal))
+                row.owner_id = self.owner_id
                 row.embedding = m.ChunkEmbedding(embedding=vector.tolist(), model=self.settings.embed_model)
                 s.add(row)
 
@@ -190,16 +195,24 @@ class PostgresStore(Store):
                     m.Document.source_path == node.source_path,
                 )
             )
-            s.add(m.Document.from_dict(node.to_dict()))
+            document = m.Document.from_dict(node.to_dict())
+            document.owner_id = self.owner_id
+            s.add(document)
 
     def flush(self) -> None:
         """Nothing is buffered: every operation has already committed."""
 
     # ---- search (Stage 3) -------------------------------------------------------------------
-    def open_search(self, source: Optional[str] = None) -> Any:
+    def open_search(
+        self,
+        source: Optional[str] = None,
+        *,
+        owner_id: Optional[uuid.UUID] = None,
+        include_unowned: bool = False,
+    ) -> Any:
         from app.storage.pg_search import PgSearchIndex  # lazy: keeps module import light
 
-        return PgSearchIndex.open(self, source)
+        return PgSearchIndex.open(self, source, owner_id=owner_id, include_unowned=include_unowned)
 
     # ---- legacy video embedding (Stage 5) ---------------------------------------------------
     def replace_video_chunks(self, build: Callable[[], Index]) -> tuple[int, int]:

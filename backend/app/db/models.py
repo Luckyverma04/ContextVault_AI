@@ -174,6 +174,39 @@ class AuditEvent(Base):
     )
 
 
+class UploadJob(Base):
+    """Durable state for a resumable Phase 5 upload and its background processing."""
+
+    __tablename__ = "upload_jobs"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=sql_text("gen_random_uuid()")
+    )
+    owner_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", name="fk_upload_jobs_owner_id_users", ondelete="SET NULL"), nullable=True
+    )
+    object_key: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    original_name: Mapped[str] = mapped_column(Text, nullable=False)
+    content_type: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    bytes_received: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default=sql_text("0"))
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="UPLOADING", server_default=sql_text("'UPLOADING'"))
+    multipart_upload_id: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    multipart_parts: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default=sql_text("'[]'::jsonb"))
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now(), onupdate=_utcnow)
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        CheckConstraint("size_bytes >= 0", name="ck_upload_jobs_size_nonnegative"),
+        CheckConstraint("bytes_received >= 0 AND bytes_received <= size_bytes", name="ck_upload_jobs_bytes_valid"),
+        CheckConstraint("status IN ('UPLOADING','UPLOADED','PROCESSING','READY','FAILED')", name="ck_upload_jobs_status"),
+        Index("ix_upload_jobs_owner_status", "owner_id", "status"),
+        Index("ix_upload_jobs_updated_at", "updated_at"),
+    )
+
+
 class Document(Base):
     """One file known to the system (a root upload or an extracted child); mirrors `FileNode`."""
 
