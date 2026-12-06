@@ -296,8 +296,8 @@ Each phase will land as its own reviewed pull request:
 - [ ] **Phase 2:** multi-format ingestion (video, audio, PDF, DOCX, TXT, CSV, XLSX). *In progress: 2A (core, TXT, PDF text, DOCX text) and 2B (CSV, XLSX, audio/video uploads) done; 2C archives and PPTX, 2D OCR to follow.*
 - [ ] **Phase 3:** PostgreSQL + pgvector storage with migrations. *Part 1 (schema, migrations, health checks) and Part 2 stages 1-2 (storage interface, ingestion) are merged; stages 3-6 (pgvector search/`ask`, `import-index`, PostgreSQL `embed`, CLI/docs/CI) are implemented on this branch but not yet verified against a real PostgreSQL database, so this box stays unchecked until they are.*
 - [ ] **Phase 4:** JWT authentication and strict per-user isolation
-- [ ] **Phase 5:** S3-compatible file storage, batch upload and background processing with per-file status
-- [ ] **Phase 6:** semantic caching, invalidated whenever a knowledge base changes
+- [x] **Phase 5:** S3-compatible file storage, batch upload and background processing with per-file status
+- [ ] **Phase 6:** semantic caching, invalidated whenever a knowledge base changes. [Setup and validation](docs/PHASE6_SEMANTIC_CACHE.md).
 - [ ] **Phase 7:** React + Tailwind dashboard (upload, processing status, chat, history, settings)
 - [ ] **Phase 8:** clickable citations that jump to the video timestamp or PDF page
 - [ ] **Phase 9:** Docker, CI and deployment guide
