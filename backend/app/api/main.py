@@ -20,6 +20,7 @@ from app.db.models import User, UploadJob
 from app.db.models import Conversation
 from app.services.answering import answer_question
 from app.services.history import add_message, record_audit
+from app.services.semantic_cache import get_cached_answer, knowledge_fingerprint, put_cached_answer
 from app.services import ollama
 from app.ingestion import pipeline as ingest_pipeline
 from app.storage.factory import get_store
@@ -341,8 +342,36 @@ def ask(
 
     store = get_store(settings)
     try:
-        index = store.open_search(owner_id=user.id if not user.is_admin else None, include_unowned=user.is_admin)
-        result = answer_question(question, index, settings)
+        cache_owner = None if user.is_admin else user.id
+        cache_hit = False
+        if settings.semantic_cache_enabled and cache_owner is not None:
+            query_vector = ollama.embed_query(question, settings)
+            with store._db("checking semantic answer cache") as cache_session:
+                fingerprint = knowledge_fingerprint(cache_session, cache_owner, settings)
+                result = get_cached_answer(
+                    cache_session, owner_id=cache_owner, query_vector=query_vector,
+                    fingerprint=fingerprint, settings=settings,
+                )
+                if result is not None and knowledge_fingerprint(cache_session, cache_owner, settings) != fingerprint:
+                    result = None
+            cache_hit = result is not None
+            if result is None:
+                index = store.open_search(owner_id=cache_owner)
+                result = answer_question(
+                    question, index, settings,
+                    embed_query_fn=lambda _question, _settings: query_vector,
+                )
+                if result.grounded:
+                    with store._db("storing semantic answer cache") as cache_session:
+                        if knowledge_fingerprint(cache_session, cache_owner, settings) == fingerprint:
+                            put_cached_answer(
+                                cache_session, owner_id=cache_owner, question=question,
+                                query_vector=query_vector, fingerprint=fingerprint,
+                                result=result, settings=settings,
+                            )
+        else:
+            index = store.open_search(owner_id=cache_owner, include_unowned=user.is_admin)
+            result = answer_question(question, index, settings)
         add_message(session, conversation, role="user", content=question)
         cited_sources = [
             {"ref": source.ref, "title": source.title, "file_id": source.file_id, "score": source.score}
@@ -359,7 +388,7 @@ def ask(
             action="conversation.asked",
             resource_type="conversation",
             resource_id=str(conversation.id),
-            metadata={"grounded": result.grounded, "source_count": len(retrieved_sources)},
+            metadata={"grounded": result.grounded, "source_count": len(retrieved_sources), "cache_hit": cache_hit},
         )
         session.commit()
         return {
