@@ -344,20 +344,35 @@ def ask(
         index = store.open_search(owner_id=user.id if not user.is_admin else None, include_unowned=user.is_admin)
         result = answer_question(question, index, settings)
         add_message(session, conversation, role="user", content=question)
-        citations = [
+        cited_sources = [
             {"ref": source.ref, "title": source.title, "file_id": source.file_id, "score": source.score}
             for source in result.sources
         ]
-        add_message(session, conversation, role="assistant", content=result.answer, citations=citations)
+        retrieved_sources = [
+            {"ref": source.ref, "title": source.title, "file_id": source.file_id, "score": source.score}
+            for source in result.retrieved
+        ]
+        add_message(session, conversation, role="assistant", content=result.answer, citations=cited_sources or retrieved_sources)
         record_audit(
             session,
             actor_user_id=user.id,
             action="conversation.asked",
             resource_type="conversation",
             resource_id=str(conversation.id),
-            metadata={"grounded": result.grounded, "source_count": len(result.sources)},
+            metadata={"grounded": result.grounded, "source_count": len(retrieved_sources)},
         )
         session.commit()
-        return {"answer": result.answer, "grounded": result.grounded, "sources": citations}
+        return {
+            "answer": result.answer,
+            "grounded": result.grounded,
+            "sources": cited_sources,
+            "retrieved_sources": retrieved_sources,
+        }
+    except StorageError as exc:
+        session.rollback()
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from None
+    except OllamaError as exc:
+        session.rollback()
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from None
     finally:
         store.close()
