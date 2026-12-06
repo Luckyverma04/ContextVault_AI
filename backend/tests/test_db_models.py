@@ -11,7 +11,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.schema import CreateIndex, CreateTable
 
 from app.db.base import Base
-from app.db.models import AuditEvent, Chunk, ChunkEmbedding, Conversation, Document, Message, User
+from app.db.models import AuditEvent, Chunk, ChunkEmbedding, Conversation, Document, Message, UploadJob, User
 from app.db.vectors import EMBEDDING_DIM, EmbeddingDimensionError, validate_embedding
 from app.ingestion.models import Chunk as IngestChunk
 from app.ingestion.models import FileNode, FileStatus, Locator
@@ -29,7 +29,7 @@ def index_ddl(table, name):
 
 def test_tables_registered():
     assert set(Base.metadata.tables) == {
-        "users", "documents", "chunks", "chunk_embeddings", "conversations", "messages", "audit_events"
+        "users", "documents", "chunks", "chunk_embeddings", "conversations", "messages", "audit_events", "upload_jobs"
     }
 
 
@@ -39,6 +39,14 @@ def test_history_and_audit_models_are_owner_scoped_and_safe():
     assert AuditEvent.__table__.c.metadata.nullable is False
     assert any(c.name.endswith("messages_role") for c in Message.__table__.constraints)
     assert any(c.name.endswith("audit_events_action_nonempty") for c in AuditEvent.__table__.constraints)
+
+
+def test_upload_job_model_tracks_resumable_status_safely():
+    assert UploadJob.__table__.c.owner_id.nullable
+    assert UploadJob.__table__.c.bytes_received.server_default.arg.text == "0"
+    assert UploadJob.__table__.c.multipart_parts.nullable is False
+    assert any(c.name.endswith("ck_upload_jobs_status") for c in UploadJob.__table__.constraints)
+    assert any(i.name == "ix_upload_jobs_owner_status" for i in UploadJob.__table__.indexes)
 
 
 def test_user_model_has_uuid_identity_and_authentication_foundation():
