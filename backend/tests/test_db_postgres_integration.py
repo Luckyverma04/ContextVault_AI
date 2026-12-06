@@ -26,6 +26,9 @@ if RUN_PG:
     from app.db.health import check_database
     from app.db.init_db import alembic_config, init_database, run_migrations
     from app.db.models import Chunk, ChunkEmbedding, Document, User
+    from app.services.answering import AnswerResult
+    from app.services.semantic_cache import get_cached_answer, knowledge_fingerprint, put_cached_answer
+    from app.core.config import Settings
     from app.db.session import session_scope, create_session_factory
 
 
@@ -74,6 +77,51 @@ def test_health_check_reports_ok(engine):
     report = check_database(engine)
     assert report.ok, report.to_dict()
     assert report.pgvector_installed and report.schema_up_to_date and not report.missing_tables
+
+
+def test_semantic_cache_is_owner_scoped_and_invalidates_on_owner_change(session):
+    user_one = User(email="cache-one@example.com", password_hash="hash")
+    user_two = User(email="cache-two@example.com", password_hash="hash")
+    session.add_all([user_one, user_two])
+    session.flush()
+    first = make_doc("1" * 32, owner_id=user_one.id)
+    second = make_doc("2" * 32, owner_id=user_two.id)
+    session.add_all([first, second])
+    session.flush()
+    add_chunk(session, first, 0, "owner one passage", owner_id=user_one.id)
+    add_chunk(session, second, 0, "owner two passage", owner_id=user_two.id)
+    session.commit()
+
+    settings = Settings(semantic_cache_enabled=True, semantic_cache_threshold=0.9)
+    query = vec(0)
+    fingerprint = knowledge_fingerprint(session, user_one.id, settings)
+    put_cached_answer(
+        session, owner_id=user_one.id, question="What is here?", query_vector=query,
+        fingerprint=fingerprint, result=AnswerResult("cached", grounded=True), settings=settings,
+    )
+    session.commit()
+    assert get_cached_answer(
+        session, owner_id=user_one.id, query_vector=query, fingerprint=fingerprint, settings=settings
+    ).answer == "cached"
+    assert get_cached_answer(
+        session, owner_id=user_two.id, query_vector=query, fingerprint=fingerprint, settings=settings
+    ) is None
+
+    # Another user's changes do not invalidate user one's cache.
+    extra = make_doc("3" * 32, owner_id=user_two.id)
+    session.add(extra)
+    session.commit()
+    assert knowledge_fingerprint(session, user_one.id, settings) == fingerprint
+
+    # A visible change for the owner produces a new fingerprint and a cache miss.
+    chunk = session.execute(select(Chunk).where(Chunk.owner_id == user_one.id)).scalar_one()
+    chunk.text = "edited in place"
+    session.commit()
+    changed = knowledge_fingerprint(session, user_one.id, settings)
+    assert changed != fingerprint
+    assert get_cached_answer(
+        session, owner_id=user_one.id, query_vector=query, fingerprint=changed, settings=settings
+    ) is None
 
 
 def test_init_is_idempotent(engine):

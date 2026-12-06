@@ -64,6 +64,12 @@ class Settings:
     top_k: int = 5
     min_score: float = 0.35
 
+    # Semantic answer cache. A cache hit is valid only while the owner's knowledge
+    # fingerprint is unchanged.
+    semantic_cache_enabled: bool = False
+    semantic_cache_threshold: float = 0.96
+    semantic_cache_ttl_seconds: int = 86400
+
     # Text chunking for documents (PDF / DOCX / TXT); sizes are in characters
     chunk_target_chars: int = 1200
     chunk_overlap_chars: int = 150
@@ -157,6 +163,9 @@ def get_settings() -> Settings:
         max_file_bytes=int(_env("MAX_FILE_BYTES", str(Settings.max_file_bytes))),
         top_k=int(_env("TOP_K", str(Settings.top_k))),
         min_score=float(_env("MIN_SCORE", str(Settings.min_score))),
+        semantic_cache_enabled=_env_bool("SEMANTIC_CACHE_ENABLED", Settings.semantic_cache_enabled),
+        semantic_cache_threshold=float(_env("SEMANTIC_CACHE_THRESHOLD", str(Settings.semantic_cache_threshold))),
+        semantic_cache_ttl_seconds=int(_env("SEMANTIC_CACHE_TTL_SECONDS", str(Settings.semantic_cache_ttl_seconds))),
         storage_backend=storage_backend,
         object_storage_backend=_env("OBJECT_STORAGE_BACKEND", Settings.object_storage_backend).strip().lower(),
         object_storage_path=_env_path("OBJECT_STORAGE_PATH", Settings.object_storage_path),

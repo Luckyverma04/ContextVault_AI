@@ -11,7 +11,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.schema import CreateIndex, CreateTable
 
 from app.db.base import Base
-from app.db.models import AuditEvent, Chunk, ChunkEmbedding, Conversation, Document, Message, UploadJob, User
+from app.db.models import AuditEvent, Chunk, ChunkEmbedding, Conversation, Document, Message, SemanticCacheEntry, UploadJob, User
 from app.db.vectors import EMBEDDING_DIM, EmbeddingDimensionError, validate_embedding
 from app.ingestion.models import Chunk as IngestChunk
 from app.ingestion.models import FileNode, FileStatus, Locator
@@ -29,7 +29,7 @@ def index_ddl(table, name):
 
 def test_tables_registered():
     assert set(Base.metadata.tables) == {
-        "users", "documents", "chunks", "chunk_embeddings", "conversations", "messages", "audit_events", "upload_jobs"
+        "users", "documents", "chunks", "chunk_embeddings", "conversations", "messages", "audit_events", "upload_jobs", "semantic_cache_entries"
     }
 
 
@@ -47,6 +47,12 @@ def test_upload_job_model_tracks_resumable_status_safely():
     assert UploadJob.__table__.c.multipart_parts.nullable is False
     assert any(c.name.endswith("ck_upload_jobs_status") for c in UploadJob.__table__.constraints)
     assert any(i.name == "ix_upload_jobs_owner_status" for i in UploadJob.__table__.indexes)
+
+
+def test_semantic_cache_is_owner_scoped_and_vector_backed():
+    assert not SemanticCacheEntry.__table__.c.owner_id.nullable
+    assert "VECTOR(1024)" in ddl(SemanticCacheEntry.__table__).upper()
+    assert any(i.name == "ix_semantic_cache_owner_fingerprint" for i in SemanticCacheEntry.__table__.indexes)
 
 
 def test_user_model_has_uuid_identity_and_authentication_foundation():

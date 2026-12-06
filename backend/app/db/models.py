@@ -207,6 +207,37 @@ class UploadJob(Base):
     )
 
 
+class SemanticCacheEntry(Base):
+    """A user-scoped answer reusable for a semantically similar question."""
+
+    __tablename__ = "semantic_cache_entries"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    owner_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", name="fk_semantic_cache_owner_id_users", ondelete="CASCADE"), nullable=False
+    )
+    question: Mapped[str] = mapped_column(Text, nullable=False)
+    question_embedding: Mapped[Any] = mapped_column(Vector(EMBEDDING_DIM), nullable=False)
+    answer: Mapped[str] = mapped_column(Text, nullable=False)
+    grounded: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=sql_text("true"))
+    sources: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default=sql_text("'[]'::jsonb"))
+    retrieved_sources: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default=sql_text("'[]'::jsonb"))
+    knowledge_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now())
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (
+        Index("ix_semantic_cache_owner_fingerprint", "owner_id", "knowledge_fingerprint"),
+        Index(
+            "ix_semantic_cache_question_embedding_hnsw",
+            "question_embedding",
+            postgresql_using="hnsw",
+            postgresql_ops={"question_embedding": "vector_cosine_ops"},
+            postgresql_with={"m": 16, "ef_construction": 64},
+        ),
+    )
+
+
 class Document(Base):
     """One file known to the system (a root upload or an extracted child); mirrors `FileNode`."""
 
