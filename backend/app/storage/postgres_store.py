@@ -77,6 +77,19 @@ class PostgresStore(Store):
         finally:
             session.close()
 
+    @contextmanager
+    def transaction(self, action: str) -> Iterator[Session]:
+        """Public: run one database transaction (commit on success, roll back on error).
+
+        Database errors are re-raised as `StorageError`; `action` is used in that message.
+        """
+        with self._db(action) as session:
+            yield session
+
+    def ensure_ready(self) -> None:
+        """Public: raise `StorageError` unless the database is reachable, has pgvector and is migrated."""
+        self._ensure_ready()
+
     def _ensure_ready(self) -> None:
         """Connection, pgvector extension and an up-to-date schema; otherwise say how to fix it."""
         if self._ready:
@@ -146,9 +159,14 @@ class PostgresStore(Store):
     def find_duplicate(self, sha256: str) -> Optional[FileNode]:
         self._ensure_ready()
         with self._db("looking up duplicate content") as s:
+            # Duplicates are per owner: one user's upload must never be reported (or reused) as a
+            # duplicate of another user's file. Without an owner (CLI) only unowned files count.
+            owner_filter = (
+                m.Document.owner_id == self.owner_id if self.owner_id is not None else m.Document.owner_id.is_(None)
+            )
             doc = s.execute(
                 select(m.Document)
-                .where(m.Document.sha256 == sha256, m.Document.status == FileStatus.INDEXED.value)
+                .where(m.Document.sha256 == sha256, m.Document.status == FileStatus.INDEXED.value, owner_filter)
                 .order_by(m.Document.ingested_at)
                 .limit(1)
             ).scalar_one_or_none()

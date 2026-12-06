@@ -7,6 +7,7 @@ owner credentials or an application-wide user identity into process-global state
 from __future__ import annotations
 
 from collections.abc import Iterator
+from functools import lru_cache
 from typing import Annotated, Optional
 
 from fastapi import Depends, HTTPException, status
@@ -31,14 +32,24 @@ def get_db_session() -> Iterator[Session]:
         session.close()
 
 
-def _auth_service(settings: Settings) -> AuthService:
+@lru_cache(maxsize=8)
+def _build_auth_service(secret: str, ttl_seconds: int, max_failures: int, lock_seconds: int) -> AuthService:
+    return AuthService(JWTCodec(secret, ttl_seconds=ttl_seconds), max_failures=max_failures, lock_seconds=lock_seconds)
+
+
+def build_auth_service(settings: Settings) -> AuthService:
+    """Return a shared AuthService for these settings (it holds no per-request state)."""
     if not settings.auth_jwt_secret:
         raise RuntimeError("AUTH_JWT_SECRET must be configured for authenticated API requests.")
-    return AuthService(
-        JWTCodec(settings.auth_jwt_secret, ttl_seconds=settings.auth_access_ttl_seconds),
-        max_failures=settings.auth_max_login_failures,
-        lock_seconds=settings.auth_lock_seconds,
+    return _build_auth_service(
+        settings.auth_jwt_secret,
+        settings.auth_access_ttl_seconds,
+        settings.auth_max_login_failures,
+        settings.auth_lock_seconds,
     )
+
+
+_auth_service = build_auth_service  # backwards-compatible name
 
 
 def _unauthorized() -> HTTPException:

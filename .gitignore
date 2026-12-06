@@ -77,3 +77,22 @@ backend/test_data/
 *.zip
 *.bak
 ```
+
+# Frontend: dependencies, build output, caches
+node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/coverage/
+*.tsbuildinfo
+
+# Local secrets and logs
+.env
+.env.*
+!.env.example
+*.log
+npm-debug.log*
+
+# Local uploads and OS files
+uploads/
+.DS_Store
+Thumbs.db

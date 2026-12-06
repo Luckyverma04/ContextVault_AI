@@ -72,9 +72,9 @@ class PgSearchIndex:
         include_unowned: bool = False,
     ) -> "PgSearchIndex":
         """Verify the database is usable and has searchable chunks."""
-        store._ensure_ready()
+        store.ensure_ready()
         titles: list[str] = []
-        with store._db("opening the search index") as s:
+        with store.transaction("opening the search index") as s:
             store._check_single_model(s)
 
             base_query = (
@@ -99,17 +99,19 @@ class PgSearchIndex:
                     total = s.execute(base_query.where(condition)).scalar_one()
 
                     if total == 0:
-                        titles = list(
-                            s.execute(
-                                select(distinct(m.Chunk.title))
-                                .join(
-                                    m.ChunkEmbedding,
-                                    m.ChunkEmbedding.chunk_pk == m.Chunk.id,
-                                )
-                                .order_by(m.Chunk.title)
-                                .limit(11)
-                            ).scalars()
+                        titles_query = (
+                            select(distinct(m.Chunk.title))
+                            .join(
+                                m.ChunkEmbedding,
+                                m.ChunkEmbedding.chunk_pk == m.Chunk.id,
+                            )
+                            .order_by(m.Chunk.title)
+                            .limit(11)
                         )
+                        if owner_id is not None:
+                            # Never list other users' file names in an error message.
+                            titles_query = titles_query.where(m.Chunk.owner_id == owner_id)
+                        titles = list(s.execute(titles_query).scalars())
                 else:
                     total = 0
             else:
@@ -172,14 +174,17 @@ class PgSearchIndex:
             .limit(top_k)
         )
 
-        exact = bool(self.source) or top_k > HNSW_MAX_EF_SEARCH
+        # An approximate HNSW scan applies the owner/source filter AFTER it has picked its ef_search
+        # nearest rows, so other users' chunks can crowd a small vault out of its own results and
+        # return too few (or no) hits. Filtered searches therefore use an exact scan.
+        exact = bool(self.source) or self.owner_id is not None or top_k > HNSW_MAX_EF_SEARCH
 
         if self.source:
             stmt = stmt.where(source_condition(self.source))
         if self.owner_id is not None:
             stmt = stmt.where(m.Chunk.owner_id == self.owner_id)
 
-        with self._store._db("searching") as s:
+        with self._store.transaction("searching") as s:
             self._store._check_single_model(s)
 
             if exact:
@@ -201,4 +206,3 @@ class PgSearchIndex:
             ]
 
         return [hit for hit in hits if hit.score >= min_score]
-

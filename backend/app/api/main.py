@@ -1,6 +1,7 @@
 """Minimal FastAPI application for authenticated API smoke tests and adapters."""
 from __future__ import annotations
 
+import logging
 from typing import Annotated
 import uuid
 from pathlib import Path
@@ -12,24 +13,25 @@ from fastapi import UploadFile, File
 from pydantic import BaseModel
 from sqlalchemy import select
 
-from app.api.auth import get_current_user, get_db_session, require_admin
-from app.auth.security import AuthenticationError, JWTCodec
-from app.auth.service import AuthService
+from app.api.auth import build_auth_service, get_current_user, get_db_session, require_admin
+from app.auth.security import AuthenticationError
 from app.core.config import Settings, get_settings
 from app.db.models import User, UploadJob
 from app.db.models import Conversation
 from app.services.answering import answer_question
 from app.services.history import add_message, record_audit
 from app.services.semantic_cache import get_cached_answer, knowledge_fingerprint, put_cached_answer
+from app.db.session import get_engine
 from app.services import ollama
 from app.ingestion import pipeline as ingest_pipeline
-from app.storage.factory import get_store
 from app.storage.base import StorageError
 from app.storage.postgres_store import PostgresStore
 from app.services.ollama import OllamaError
 from app.services.upload_jobs import enqueue_upload
 from app.storage.object_store import ObjectStoreError, create_object_store
 from sqlalchemy.orm import Session
+
+log = logging.getLogger(__name__)
 
 app = FastAPI(title="ContextVault AI API")
 
@@ -60,6 +62,49 @@ class UploadCreateRequest(BaseModel):
     filename: str
     size_bytes: int
     content_type: str | None = None
+
+
+def _open_store(settings: Settings, owner_id: uuid.UUID | None = None) -> PostgresStore:
+    """A store on the process-wide connection pool.
+
+    The engine is shared (and not disposed by `store.close()`), so a request never builds and tears
+    down its own pool.
+    """
+    return PostgresStore(settings, engine=get_engine(), owner_id=owner_id)
+
+
+def _safe_upload_name(filename: str | None) -> str:
+    """The client's file name without any directory part, so documents keep their real title."""
+    name = (filename or "").replace("\\", "/").rsplit("/", 1)[-1].strip().replace("\x00", "")
+    if name in {"", ".", ".."}:
+        return "upload.bin"
+    if len(name) > 200:
+        suffix = Path(name).suffix[:20]
+        name = name[: 200 - len(suffix)] + suffix
+    return name
+
+
+def _citation(source) -> dict[str, object]:
+    """Everything a client needs to link to the exact moment or page of a source."""
+    return {
+        "ref": source.ref,
+        "title": source.title,
+        "number": source.number,
+        "file_id": source.file_id,
+        "score": source.score,
+        "start": source.start,
+        "end": source.end,
+        "source_type": source.source_type,
+        "locator_label": source.locator_label,
+    }
+
+
+def _storage_http_status(exc: StorageError) -> int:
+    """503 for an unusable/unreachable database, 404 for 'nothing indexed to search'."""
+    message = str(exc)
+    if "PostgreSQL error while" in message or "not ready" in message:
+        return status.HTTP_503_SERVICE_UNAVAILABLE
+    return status.HTTP_404_NOT_FOUND
 
 
 def _visible_upload(session: Session, job_id: uuid.UUID, user: User) -> UploadJob | None:
@@ -160,14 +205,16 @@ def upload_document(
 ) -> dict[str, object]:
     if settings.storage_backend != "postgres":
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Authenticated upload requires PostgreSQL storage.")
-    suffix = Path(upload.filename or "upload.bin").suffix
-    temp_path: str | None = None
-    store = PostgresStore(settings, owner_id=user.id)
+    original_name = _safe_upload_name(upload.filename)
+    temp_dir: str | None = None
+    store = _open_store(settings, user.id)
     try:
-        with tempfile.NamedTemporaryFile(prefix="contextvault-upload-", suffix=suffix, delete=False) as temp:
-            temp_path = temp.name
+        # Keep the client's file name: the pipeline uses it as the document title.
+        temp_dir = tempfile.mkdtemp(prefix="contextvault-upload-")
+        temp_path = Path(temp_dir) / original_name
+        with temp_path.open("wb") as temp:
             shutil.copyfileobj(upload.file, temp)
-        report = ingest_pipeline.ingest_paths([Path(temp_path)], settings, ollama.embed_texts, store=store)
+        report = ingest_pipeline.ingest_paths([temp_path], settings, ollama.embed_texts, store=store)
         outcome = report.outcomes[0] if report.outcomes else None
         if outcome is None:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="No file was processed.")
@@ -175,7 +222,7 @@ def upload_document(
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=outcome.message)
         if outcome.status.value == "skipped":
             raise HTTPException(status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, detail=outcome.message)
-        with store._factory() as audit_session:
+        with store.transaction("recording the upload audit event") as audit_session:
             record_audit(
                 audit_session,
                 actor_user_id=user.id,
@@ -184,7 +231,6 @@ def upload_document(
                 resource_id=outcome.file_id,
                 metadata={"filename_present": bool(upload.filename), "chunks": outcome.chunks},
             )
-            audit_session.commit()
         return {"file_id": outcome.file_id, "status": outcome.status.value, "chunks": outcome.chunks}
     except OllamaError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from None
@@ -192,8 +238,8 @@ def upload_document(
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from None
     finally:
         store.close()
-        if temp_path:
-            Path(temp_path).unlink(missing_ok=True)
+        if temp_dir:
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 def _conversation_for_user(session: Session, conversation_id, user: User) -> Conversation:
@@ -206,16 +252,6 @@ def _conversation_for_user(session: Session, conversation_id, user: User) -> Con
     return conversation
 
 
-def _service(settings: Settings) -> AuthService:
-    if not settings.auth_jwt_secret:
-        raise RuntimeError("AUTH_JWT_SECRET must be configured for login.")
-    return AuthService(
-        JWTCodec(settings.auth_jwt_secret, ttl_seconds=settings.auth_access_ttl_seconds),
-        max_failures=settings.auth_max_login_failures,
-        lock_seconds=settings.auth_lock_seconds,
-    )
-
-
 @app.post("/auth/login", response_model=TokenResponse)
 def login(
     payload: LoginRequest,
@@ -223,7 +259,7 @@ def login(
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> TokenResponse:
     try:
-        auth = _service(settings)
+        auth = build_auth_service(settings)
         token = auth.authenticate(session, payload.email, payload.password)
         actor_id = uuid.UUID(auth.jwt.decode(token).subject)
         record_audit(
@@ -340,47 +376,60 @@ def ask(
     if settings.storage_backend != "postgres":
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Authenticated API requires PostgreSQL storage.")
 
-    store = get_store(settings)
+    store = _open_store(settings)
     try:
+        try:
+            store.ensure_ready()  # database down / schema not migrated: 503, not 404
+        except StorageError as exc:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from None
+
         cache_owner = None if user.is_admin else user.id
+        use_cache = settings.semantic_cache_enabled and cache_owner is not None
         cache_hit = False
-        if settings.semantic_cache_enabled and cache_owner is not None:
+        result = None
+        query_vector = None
+        fingerprint = None
+
+        if use_cache:
             query_vector = ollama.embed_query(question, settings)
-            with store._db("checking semantic answer cache") as cache_session:
-                fingerprint = knowledge_fingerprint(cache_session, cache_owner, settings)
-                result = get_cached_answer(
-                    cache_session, owner_id=cache_owner, query_vector=query_vector,
-                    fingerprint=fingerprint, settings=settings,
-                )
-                if result is not None and knowledge_fingerprint(cache_session, cache_owner, settings) != fingerprint:
-                    result = None
+            try:
+                with store.transaction("checking semantic answer cache") as cache_session:
+                    fingerprint = knowledge_fingerprint(cache_session, cache_owner, settings)
+                    result = get_cached_answer(
+                        cache_session, owner_id=cache_owner, query_vector=query_vector,
+                        fingerprint=fingerprint, settings=settings,
+                    )
+            except StorageError:
+                # The cache is an optimisation: if it fails, answer normally instead of failing.
+                log.warning("Semantic cache lookup failed; answering without it.", exc_info=True)
+                fingerprint, result = None, None
             cache_hit = result is not None
-            if result is None:
-                index = store.open_search(owner_id=cache_owner)
+
+        if result is None:
+            index = store.open_search(owner_id=cache_owner, include_unowned=user.is_admin)
+            if use_cache:
                 result = answer_question(
                     question, index, settings,
                     embed_query_fn=lambda _question, _settings: query_vector,
                 )
-                if result.grounded:
-                    with store._db("storing semantic answer cache") as cache_session:
+            else:
+                result = answer_question(question, index, settings)
+            if use_cache and fingerprint is not None and result.grounded:
+                try:
+                    with store.transaction("storing semantic answer cache") as cache_session:
+                        # Only store if the knowledge base did not change while we were answering.
                         if knowledge_fingerprint(cache_session, cache_owner, settings) == fingerprint:
                             put_cached_answer(
                                 cache_session, owner_id=cache_owner, question=question,
                                 query_vector=query_vector, fingerprint=fingerprint,
                                 result=result, settings=settings,
                             )
-        else:
-            index = store.open_search(owner_id=cache_owner, include_unowned=user.is_admin)
-            result = answer_question(question, index, settings)
+                except StorageError:
+                    log.warning("Could not store the semantic cache entry.", exc_info=True)
+
         add_message(session, conversation, role="user", content=question)
-        cited_sources = [
-            {"ref": source.ref, "title": source.title, "file_id": source.file_id, "score": source.score}
-            for source in result.sources
-        ]
-        retrieved_sources = [
-            {"ref": source.ref, "title": source.title, "file_id": source.file_id, "score": source.score}
-            for source in result.retrieved
-        ]
+        cited_sources = [_citation(source) for source in result.sources]
+        retrieved_sources = [_citation(source) for source in result.retrieved]
         add_message(session, conversation, role="assistant", content=result.answer, citations=cited_sources or retrieved_sources)
         record_audit(
             session,
@@ -399,7 +448,7 @@ def ask(
         }
     except StorageError as exc:
         session.rollback()
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from None
+        raise HTTPException(status_code=_storage_http_status(exc), detail=str(exc)) from None
     except OllamaError as exc:
         session.rollback()
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from None

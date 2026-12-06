@@ -1,0 +1,9 @@
+# Keep line endings consistent (LF) in the repository, whatever the contributor's OS.
+* text=auto eol=lf
+
+# Never touch these.
+*.zip binary
+*.joblib binary
+*.pkl binary
+*.png binary
+*.jpg binary

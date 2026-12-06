@@ -503,5 +503,3 @@ class ChunkEmbedding(Base):
     @validates("embedding")
     def _validate_embedding(self, _key: str, value: Any) -> list[float]:
         return validate_embedding(value)
-
-

@@ -392,3 +392,34 @@ def test_downgrade_then_upgrade(engine):
     assert check_database(engine).ok
 
 
+def test_semantic_cache_drops_entries_for_older_knowledge_and_ignores_the_ollama_url(session):
+    user = User(email="cache-stale@example.com", password_hash="hash")
+    session.add(user)
+    session.flush()
+    doc = make_doc("4" * 32, owner_id=user.id)
+    session.add(doc)
+    session.flush()
+    add_chunk(session, doc, 0, "passage", owner_id=user.id)
+    session.commit()
+
+    settings = Settings(semantic_cache_enabled=True, semantic_cache_threshold=0.9)
+    # The fingerprint does not depend on where Ollama runs, only on the models and settings.
+    moved = Settings(semantic_cache_enabled=True, semantic_cache_threshold=0.9, ollama_url="http://ollama:11434")
+    old = knowledge_fingerprint(session, user.id, settings)
+    assert knowledge_fingerprint(session, user.id, moved) == old
+
+    put_cached_answer(session, owner_id=user.id, question="q1", query_vector=vec(0), fingerprint=old,
+                      result=AnswerResult("old", grounded=True), settings=settings)
+    session.commit()
+
+    add_chunk(session, doc, 1, "new passage", owner_id=user.id)
+    session.commit()
+    new = knowledge_fingerprint(session, user.id, settings)
+    assert new != old
+
+    put_cached_answer(session, owner_id=user.id, question="q2", query_vector=vec(1), fingerprint=new,
+                      result=AnswerResult("new", grounded=True), settings=settings)
+    session.commit()
+    # The entry made for the previous knowledge base was removed, not left until the TTL.
+    assert session.execute(text("SELECT count(*) FROM semantic_cache_entries")).scalar_one() == 1
+    assert get_cached_answer(session, owner_id=user.id, query_vector=vec(0), fingerprint=old, settings=settings) is None
