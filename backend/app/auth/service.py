@@ -28,7 +28,7 @@ class AuthService:
         self.hasher = hasher or PasswordHasher()
         self.max_failures = max_failures
         self.lock_seconds = lock_seconds
-        self._dummy_hash = self.hasher.hash(secretsafe_placeholder())
+        self._dummy_hash: Optional[str] = None  # computed lazily: scrypt is deliberately slow
 
     def authenticate(self, session: Session, email: str, password: str, now: Optional[datetime] = None) -> str:
         """Return an access token or raise one generic authentication error."""
@@ -37,7 +37,7 @@ class AuthService:
         user = session.execute(select(User).where(func.lower(User.email) == normalized)).scalar_one_or_none()
 
         if user is None:
-            self.hasher.verify(password, self._dummy_hash)
+            self.hasher.verify(password, self._timing_dummy_hash())
             raise AuthenticationError("Invalid email or password.")
 
         if not user.is_active or (user.locked_until is not None and user.locked_until > current):
@@ -54,6 +54,12 @@ class AuthService:
         user.locked_until = None
         session.flush()
         return self.jwt.encode(str(user.id), user.token_version)
+
+    def _timing_dummy_hash(self) -> str:
+        """Hash used to equalise timing for unknown emails; built once, on first use."""
+        if self._dummy_hash is None:
+            self._dummy_hash = self.hasher.hash(secretsafe_placeholder())
+        return self._dummy_hash
 
     def current_user(self, session: Session, token: str) -> User:
         claims: AccessToken = self.jwt.decode(token)
@@ -74,4 +80,3 @@ class AuthService:
 def secretsafe_placeholder() -> str:
     """Return a fixed dummy input; it is never accepted as a real credential."""
     return "contextvault-dummy-password-for-timing-only"
-

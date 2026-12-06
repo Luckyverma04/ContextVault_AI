@@ -246,3 +246,31 @@ def test_ask_cli_runs_on_postgres(monkeypatch, store, pg_settings, capsys):
     assert "Revenue grew [1]." in out and "finance.txt" in out and "lines 1-2" in out
     assert cli.main(["ask", "--source", "nothing-matches", "revenue"]) == 1
     assert "No indexed file matches" in capsys.readouterr().err
+
+
+def test_owner_scoped_search_error_does_not_list_other_users_files(engine, pg_settings):
+    from sqlalchemy.orm import Session
+    from app.db import models as m
+
+    with Session(engine) as s:
+        owner, other = m.User(email="own@example.com", password_hash="h"), m.User(email="oth@example.com", password_hash="h")
+        s.add_all([owner, other])
+        s.commit()
+        owner_id, other_id = owner.id, other.id
+    try:
+        mine = PostgresStore(pg_settings, engine=engine, owner_id=owner_id)
+        theirs = PostgresStore(pg_settings, engine=engine, owner_id=other_id)
+        node_a = FileNode(file_id="a" * 32, root_file_id="a" * 32, name="mine.txt", source_path="/m.txt",
+                          source_type="txt", size_bytes=3, sha256="1" * 64, status=FileStatus.INDEXED)
+        node_b = FileNode(file_id="b" * 32, root_file_id="b" * 32, name="secret-salary.txt", source_path="/s.txt",
+                          source_type="txt", size_bytes=3, sha256="2" * 64, status=FileStatus.INDEXED)
+        for st, nd, title in ((mine, node_a, "mine.txt"), (theirs, node_b, "secret-salary.txt")):
+            chunk = Chunk(file_id=nd.file_id, root_file_id=nd.file_id, source_type="txt", title=title,
+                          text="alpha", locator=Locator(line_start=1, line_end=1), ordinal=0)
+            st.add_file(nd, [chunk], embed_1024(["alpha"]))
+        with pytest.raises(ValueError) as exc:
+            mine.open_search("no-such-file", owner_id=owner_id)
+        assert "mine.txt" in str(exc.value) and "secret-salary" not in str(exc.value)
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("TRUNCATE users, documents CASCADE"))

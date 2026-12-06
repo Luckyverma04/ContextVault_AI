@@ -8,7 +8,7 @@ from typing import Any, Optional
 import uuid
 
 import numpy as np
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, or_, select, text
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
@@ -18,25 +18,26 @@ from app.services.answering import AnswerResult, Source
 
 
 def knowledge_fingerprint(session: Session, owner_id: uuid.UUID, settings: Settings) -> str:
-    """Hash row contents and versions using one PostgreSQL snapshot."""
+    """Cheap fingerprint of one owner's searchable data, from PostgreSQL row versions.
+
+    Every INSERT, UPDATE or DELETE of a document, chunk or embedding changes the row version
+    (`xmin`) or the set of rows, so any change yields a different fingerprint. Only keys and row
+    versions are hashed (never the 1024-float vectors or the text), so this stays fast on big vaults.
+    """
     digests = session.execute(text("""
         SELECT
-            (SELECT encode(sha256(convert_to(string_agg(
-                        encode(sha256(convert_to(to_jsonb(d)::text || d.xmin::text, 'UTF8')), 'hex'),
-                        '' ORDER BY d.file_id), 'UTF8')), 'hex')
+            (SELECT encode(sha256(convert_to(coalesce(string_agg(d.file_id || ':' || d.xmin::text, ',' ORDER BY d.file_id), ''), 'UTF8')), 'hex')
              FROM documents d WHERE d.owner_id = :owner_id),
-            (SELECT encode(sha256(convert_to(string_agg(
-                        encode(sha256(convert_to(to_jsonb(c)::text || c.xmin::text, 'UTF8')), 'hex'),
-                        '' ORDER BY c.id), 'UTF8')), 'hex')
+            (SELECT encode(sha256(convert_to(coalesce(string_agg(c.id::text || ':' || c.xmin::text, ',' ORDER BY c.id), ''), 'UTF8')), 'hex')
              FROM chunks c WHERE c.owner_id = :owner_id),
-            (SELECT encode(sha256(convert_to(string_agg(
-                        encode(sha256(convert_to(to_jsonb(e)::text || e.xmin::text, 'UTF8')), 'hex'),
-                        '' ORDER BY e.chunk_pk), 'UTF8')), 'hex')
+            (SELECT encode(sha256(convert_to(coalesce(string_agg(e.chunk_pk::text || ':' || e.xmin::text, ',' ORDER BY e.chunk_pk), ''), 'UTF8')), 'hex')
              FROM chunk_embeddings e JOIN chunks c ON c.id = e.chunk_pk
              WHERE c.owner_id = :owner_id)
     """), {"owner_id": owner_id}).one()
+    # The Ollama URL is deliberately not part of this: the same models behind a different host
+    # (localhost vs a Docker service name) give the same answers.
     payload = json.dumps([
-        "answer-v1", settings.ollama_url, settings.embed_model, settings.llm_model,
+        "answer-v2", settings.embed_model, settings.llm_model,
         settings.top_k, settings.min_score, *digests,
     ])
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -72,6 +73,10 @@ def get_cached_answer(
     vector = validate_embedding(query_vector)
     if not any(vector):
         return None
+    # Exact scan: an approximate HNSW scan would filter by owner/fingerprint only after fetching its
+    # nearest rows across ALL users, which can hide a valid entry (a false cache miss). This table is
+    # filtered down to one owner's current entries by the btree index, so exact is cheap.
+    session.execute(text("SET LOCAL enable_indexscan = off"))
     distance = m.SemanticCacheEntry.question_embedding.cosine_distance(vector).label("distance")
     stmt = (
         select(m.SemanticCacheEntry, distance)
@@ -111,8 +116,14 @@ def put_cached_answer(
     if not any(vector):
         return
     now = datetime.now(timezone.utc)
+    # Drop this owner's expired entries and any entry made for an older knowledge base: they can
+    # never be hit again, and leaving them for the TTL only bloats the table and its vector index.
     session.execute(delete(m.SemanticCacheEntry).where(
-        m.SemanticCacheEntry.owner_id == owner_id, m.SemanticCacheEntry.expires_at <= now,
+        m.SemanticCacheEntry.owner_id == owner_id,
+        or_(
+            m.SemanticCacheEntry.expires_at <= now,
+            m.SemanticCacheEntry.knowledge_fingerprint != fingerprint,
+        ),
     ))
     session.add(
         m.SemanticCacheEntry(

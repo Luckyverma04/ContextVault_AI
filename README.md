@@ -273,12 +273,12 @@ ContextVault_AI/
 
 ## Known limitations
 
-- Single user and local files only. Video, audio, TXT, PDF-text, DOCX-text, CSV and XLSX are searchable; PPTX, archives and OCR are still to come in Phase 2 (multi-user support is on the roadmap).
+- The command-line prototype and the default file backend are single-user. Multi-user accounts need `STORAGE_BACKEND=postgres` and `AUTH_JWT_SECRET`. Video, audio, TXT, PDF-text, DOCX-text, CSV and XLSX are searchable; PPTX, archives and OCR are still to come in Phase 2.
 - Chunk locators for documents are approximate at chunk boundaries: the overlap text repeated at the start of a chunk is not reflected in its page or paragraph range.
 - Password-protected PDFs are not opened.
-- The default index is a local `joblib` file, which is fine for a prototype but does not scale. PostgreSQL + pgvector is available as an opt-in backend (`STORAGE_BACKEND=postgres`); its search, import and `embed` paths still need to be verified against a real database (see the roadmap).
+- The default index is a local `joblib` file, which is fine for a prototype but does not scale. PostgreSQL + pgvector is available as an opt-in backend (`STORAGE_BACKEND=postgres`); the CI `postgres-tests` job runs the whole suite against a real PostgreSQL + pgvector.
 - Whisper and Ollama quality depend on your hardware and models; the `MIN_SCORE` threshold needs tuning on real content.
-- It is command-line only for now.
+- There is a FastAPI backend (`uvicorn app.api.main:app`) and a command-line interface, but no web UI yet (Phase 7).
 
 ---
 
@@ -294,10 +294,10 @@ Each phase will land as its own reviewed pull request:
 
 - [x] **Phase 1:** clean up and refactor the existing pipeline, add configuration, tests and docs
 - [ ] **Phase 2:** multi-format ingestion (video, audio, PDF, DOCX, TXT, CSV, XLSX). *In progress: 2A (core, TXT, PDF text, DOCX text) and 2B (CSV, XLSX, audio/video uploads) done; 2C archives and PPTX, 2D OCR to follow.*
-- [ ] **Phase 3:** PostgreSQL + pgvector storage with migrations. *Part 1 (schema, migrations, health checks) and Part 2 stages 1-2 (storage interface, ingestion) are merged; stages 3-6 (pgvector search/`ask`, `import-index`, PostgreSQL `embed`, CLI/docs/CI) are implemented on this branch but not yet verified against a real PostgreSQL database, so this box stays unchecked until they are.*
-- [ ] **Phase 4:** JWT authentication and strict per-user isolation
+- [x] **Phase 3:** PostgreSQL + pgvector storage with migrations (schema, storage interface, ingestion, pgvector search/`ask`, `import-index`, PostgreSQL `embed`, CLI, docs and CI). The CI `postgres-tests` job runs the suite against a real PostgreSQL + pgvector.
+- [x] **Phase 4:** JWT authentication and strict per-user isolation. Set `AUTH_JWT_SECRET` (see `.env.example`) and create users with `python -m app.cli user-create`.
 - [x] **Phase 5:** S3-compatible file storage, batch upload and background processing with per-file status
-- [ ] **Phase 6:** semantic caching, invalidated whenever a knowledge base changes. [Setup and validation](docs/PHASE6_SEMANTIC_CACHE.md).
+- [x] **Phase 6:** semantic caching, invalidated whenever a knowledge base changes (opt-in via `SEMANTIC_CACHE_ENABLED`). [Setup and validation](docs/PHASE6_SEMANTIC_CACHE.md).
 - [ ] **Phase 7:** React + Tailwind dashboard (upload, processing status, chat, history, settings)
 - [ ] **Phase 8:** clickable citations that jump to the video timestamp or PDF page
 - [ ] **Phase 9:** Docker, CI and deployment guide

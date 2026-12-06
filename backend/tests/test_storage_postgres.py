@@ -171,3 +171,25 @@ def test_ingest_with_wrong_dimension_fails_cleanly_and_is_recorded(store, engine
     with Session(engine) as s:
         assert [d.status for d in s.execute(select(m.Document)).scalars()] == ["failed"]
     assert counts(engine)[1:] == (0, 0)
+
+
+def _make_users(engine, *emails):
+    with Session(engine) as s:
+        users = [m.User(email=e, password_hash="hash") for e in emails]
+        s.add_all(users)
+        s.commit()
+        return [u.id for u in users]
+
+
+def test_find_duplicate_is_scoped_to_the_owner(engine, pg_settings):
+    owner_a, owner_b = _make_users(engine, "dup-a@example.com", "dup-b@example.com")
+    try:
+        store_a = PostgresStore(pg_settings, engine=engine, owner_id=owner_a)
+        store_b = PostgresStore(pg_settings, engine=engine, owner_id=owner_b)
+        store_a.add_file(node(), chunks(), embed_1024(["a", "b"]))
+        assert store_a.find_duplicate("a" * 64).file_id == "f" * 32
+        assert store_b.find_duplicate("a" * 64) is None  # another user's file is never "your" duplicate
+        assert PostgresStore(pg_settings, engine=engine).find_duplicate("a" * 64) is None  # nor an unowned one's
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("TRUNCATE users, documents CASCADE"))
