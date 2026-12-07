@@ -16,7 +16,7 @@ import uuid
 from sqlalchemy import select
 
 from app.core.config import Settings
-from app.db.models import UploadJob
+from app.db.models import Document, UploadJob
 from app.db.session import get_engine, get_session_factory
 from app.ingestion import pipeline as ingest_pipeline
 from app.services import ollama
@@ -37,10 +37,15 @@ def _safe_name(name: str) -> str:
     return cleaned
 
 
-def _set_status(job_id: uuid.UUID, settings: Settings, status: str, **values: object) -> None:
+def _set_status(job_id: uuid.UUID, settings: Settings, status: str, *, document_id: str | None = None,
+                **values: object) -> None:
     with get_session_factory()() as session:  # shared pool: no engine is built per update
         job = session.get(UploadJob, job_id)
         if job is not None:
+            if document_id and job.owner_id is not None:
+                document = session.get(Document, document_id)
+                if document is not None and document.owner_id == job.owner_id:
+                    document.extra_metadata = {**(document.extra_metadata or {}), "preview_upload_job": str(job.id)}
             job.status = status
             for key, value in values.items():
                 setattr(job, key, value)
@@ -79,7 +84,10 @@ def process_upload_job(job_id: uuid.UUID, settings: Settings) -> None:
                 message = outcome.message if outcome is not None else "No file was processed."
                 _set_status(job_id, settings, "FAILED", error_message=message)
             else:
-                _set_status(job_id, settings, "READY", completed_at=datetime.now(timezone.utc), error_message=None)
+                _set_status(
+                    job_id, settings, "READY", completed_at=datetime.now(timezone.utc), error_message=None,
+                    document_id=outcome.file_id,
+                )
         finally:
             store.close()
     except Exception as exc:  # worker boundary: persist a safe message and keep the process alive

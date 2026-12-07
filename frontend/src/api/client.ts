@@ -9,7 +9,7 @@ export type VaultDocument = {
 };
 export type Profile = { id: string; email: string; is_admin: boolean };
 export type Conversation = { id: string; title: string };
-export type Source = { ref: number; title: string; file_id: string; score: number };
+export type Source = { ref: number; title: string; file_id: string; score: number; start?: number; end?: number; source_type?: string; locator_label?: string };
 export type Message = { id: number; role: string; content: string; citations: Source[] };
 export type Answer = { answer: string; grounded: boolean; sources: Source[]; retrieved_sources: Source[] };
 
@@ -98,6 +98,8 @@ export function createApi(token = '') {
     login: (email: string, password: string) => post<{ access_token: string }>('/auth/login', { email, password }),
     me: () => request<Profile>('/me'),
     documents: () => request<VaultDocument[]>('/documents'),
+    preview: async (id: string, signal: AbortSignal) =>
+      (await fetchResponse(`/documents/${encodeURIComponent(id)}/preview`, { signal })).blob(),
     jobs: () => request<UploadJob[]>('/uploads'),
     status: (id: string) => request<UploadJob>(`/uploads/${id}`),
     start: (file: File, fingerprint: string) => post<UploadJob>('/uploads', {

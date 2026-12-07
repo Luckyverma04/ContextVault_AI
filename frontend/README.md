@@ -44,3 +44,14 @@ Keep the backend running during processing.
 Use HTTPS or localhost for file verification in the browser. With Node 24, run
 `npm test` for upload checkpoints and chat behavior, and `npm run build`
 for the TypeScript and production bundler check.
+
+## Dashboard and citations
+
+Login opens `#dashboard`. The sidebar links to documents and uploads, chat, conversation history
+and settings. The notification bell lists recent completed and failed jobs from the signed-in
+user's upload feed. In chat, select a bracketed reference or its title to view the cited PDF
+page or seek to the cited time in a media file. Legacy references retain their saved locator.
+The preview endpoint requires both the document and its linked upload to belong to the caller.
+
+Run `npm run lint`, `npm test` and `npm run build` from this directory. The PostgreSQL CI job also
+opens the live production build in Chromium, signs in and verifies PDF, video and legacy previews.
