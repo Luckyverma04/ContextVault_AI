@@ -206,3 +206,70 @@ class PgSearchIndex:
             ]
 
         return [hit for hit in hits if hit.score >= min_score]
+
+    def search_hybrid(
+        self,
+        query_text: str,
+        query_vector: np.ndarray,
+        top_k: int,
+        min_score: float,
+    ) -> list[Hit]:
+        """Fuse dense pgvector cosine similarity with PostgreSQL GIN full-text ranking."""
+        if top_k <= 0:
+            return []
+        candidate_k = min(max(top_k * 4, 20), 80)
+        dense_floor = max(0.12, min_score * 0.6)
+        dense_hits = self.search(query_vector, candidate_k, dense_floor)
+        if not dense_hits and not query_text.strip():
+            return []
+
+        fts_ranks: dict[str, float] = {}
+        fts_records: dict[str, tuple[dict[str, Any], float]] = {}
+        cleaned = " ".join(query_text.split())
+        if cleaned:
+            query = validate_embedding(query_vector)
+            unit = normalise(np.asarray(query, dtype=np.float32)).tolist()
+            ts_query = func.websearch_to_tsquery(m.FTS_CONFIG, cleaned)
+            rank_expr = func.ts_rank_cd(m.Chunk.text_search, ts_query).label("fts_rank")
+            cos_dist = m.ChunkEmbedding.embedding.cosine_distance(unit).label("distance")
+            fts_stmt = (
+                select(m.Chunk, rank_expr, cos_dist)
+                .join(m.ChunkEmbedding, m.ChunkEmbedding.chunk_pk == m.Chunk.id)
+                .where(m.Chunk.text_search.op("@@")(ts_query))
+                .order_by(rank_expr.desc(), m.Chunk.id)
+                .limit(candidate_k)
+            )
+            if self.source:
+                fts_stmt = fts_stmt.where(source_condition(self.source))
+            if self.owner_id is not None:
+                fts_stmt = fts_stmt.where(m.Chunk.owner_id == self.owner_id)
+            try:
+                with self._store.transaction("hybrid full-text searching") as s:
+                    rows = s.execute(fts_stmt).all()
+                for chunk, rank, dist in rows:
+                    rec = search_record(chunk)
+                    key = str(rec.get("chunk_key") or rec.get("chunk_id") or chunk.id)
+                    fts_ranks[key] = float(rank or 0.0)
+                    fts_records[key] = (rec, float(1.0 - dist))
+            except StorageError:
+                log.debug("FTS hybrid boost skipped; falling back to dense hits.", exc_info=True)
+
+        merged: dict[str, Hit] = {}
+        for h in dense_hits:
+            key = str(h.record.get("chunk_key") or h.record.get("chunk_id") or id(h.record))
+            merged[key] = Hit(score=h.score, record=h.record)
+        for key, (rec, cos_score) in fts_records.items():
+            if cos_score < max(0.10, min_score * 0.5):
+                continue
+            if key not in merged:
+                merged[key] = Hit(score=cos_score, record=rec)
+
+        max_fts = max(fts_ranks.values(), default=0.0)
+        scored: list[Hit] = []
+        for key, h in merged.items():
+            fts_norm = (fts_ranks.get(key, 0.0) / max_fts) if max_fts > 0 else 0.0
+            combined = min(1.0, h.score + (0.12 * fts_norm))
+            if combined >= min_score:
+                scored.append(Hit(score=combined, record=h.record))
+        scored.sort(key=lambda item: -item.score)
+        return scored[:top_k]

@@ -110,8 +110,54 @@ def _node(path: Path, root_id: str, source_type: str, size: int, sha: str, statu
     )
 
 
+ProgressFn = Callable[[str, int, str], None]
+
+
+def _embed_deduped(
+    texts: Sequence[str],
+    settings: Settings,
+    embed_fn: EmbedFn,
+    on_progress: Optional[ProgressFn] = None,
+) -> np.ndarray:
+    """Embed texts while deduplicating identical chunks within the document and reporting progress."""
+    unique_texts: list[str] = []
+    seen: dict[str, int] = {}
+    mapping: list[int] = []
+    for t in texts:
+        idx = seen.get(t)
+        if idx is None:
+            idx = len(unique_texts)
+            seen[t] = idx
+            unique_texts.append(t)
+        mapping.append(idx)
+
+    if on_progress is None:
+        unique_vectors = np.asarray(embed_fn(unique_texts, settings), dtype=np.float32)
+    else:
+        total = len(unique_texts)
+        step = max(1, settings.embed_batch_size * max(1, settings.embed_concurrency))
+        parts: list[np.ndarray] = []
+        done = 0
+        for offset in range(0, total, step):
+            batch = unique_texts[offset : offset + step]
+            pct = 55 + int(35 * (done / max(1, total)))
+            on_progress("embedding", pct, f"Embedding chunks ({done}/{total})...")
+            arr = np.asarray(embed_fn(batch, settings), dtype=np.float32)
+            parts.append(arr)
+            done += len(batch)
+        unique_vectors = np.vstack(parts) if len(parts) > 1 else parts[0]
+        on_progress("embedding", 92, f"Embedded {total} unique chunks")
+
+    if len(unique_vectors) != len(unique_texts):
+        raise ValueError("Embedding count does not match unique chunk count.")
+    if len(unique_texts) == len(texts):
+        return unique_vectors
+    return unique_vectors[mapping]
+
+
 def ingest_file(
-    path: Path, settings: Settings, embed_fn: EmbedFn, store: Store, limits: SafetyLimits
+    path: Path, settings: Settings, embed_fn: EmbedFn, store: Store, limits: SafetyLimits,
+    *, on_progress: Optional[ProgressFn] = None,
 ) -> IngestOutcome:
     """Ingest one file into `store` and report what happened."""
     file_id = new_file_id()
@@ -128,6 +174,8 @@ def ingest_file(
         return IngestOutcome(path, FileStatus.FAILED, message=err.message, error_code=err.code)
 
     try:
+        if on_progress:
+            on_progress("hashing", 25, f"Verifying {path.name}...")
         size = path.stat().st_size
         check_file_size(size, limits)
         sha = sha256_file(path)
@@ -143,6 +191,8 @@ def ingest_file(
     existing = store.find_duplicate(sha)
     if existing is not None:
         msg = f"Identical content is already indexed as '{existing.name}'."
+        if on_progress:
+            on_progress("ready", 100, msg)
         return IngestOutcome(path, FileStatus.DUPLICATE, existing.file_id, message=msg)
 
     extractor = get_extractor(source_type)
@@ -159,6 +209,8 @@ def ingest_file(
         warnings.append(f"Extension '{path.suffix}' does not match the content; treated as {source_type}.")
 
     try:
+        if on_progress:
+            on_progress("extracting", 35, f"Extracting content from {path.name}...")
         result = run_extractor(source_type, path, limits, ExtractionContext(settings=settings, sha256=sha))
         warnings.extend(result.warnings)
         if result.chunks is not None:  # the extractor chose its own boundaries (rows, timestamps)
@@ -173,6 +225,8 @@ def ingest_file(
                   text=text, locator=locator, ordinal=i)
             for i, (text, locator) in enumerate(pieces)
         ]
+        if on_progress:
+            on_progress("chunking", 52, f"Created {len(chunks)} searchable chunks")
     except IngestionError as exc:
         return fail(exc)
     except Exception as exc:  # last line of defence: a parser bug must not abort the batch
@@ -180,7 +234,9 @@ def ingest_file(
         return fail(IngestionError(ErrorCode.EXTRACTION_FAILED, f"Unexpected error: {type(exc).__name__}: {exc}"))
 
     try:
-        vectors = np.asarray(embed_fn([c.text for c in chunks], settings), dtype=np.float32)
+        vectors = _embed_deduped([c.text for c in chunks], settings, embed_fn, on_progress=on_progress)
+        if on_progress:
+            on_progress("saving", 96, f"Saving {len(chunks)} chunks to database...")
         store.add_file(
             _node(path, file_id, source_type, size, sha, FileStatus.INDEXED,
                   chunk_count=len(chunks), warnings=warnings),
@@ -189,12 +245,14 @@ def ingest_file(
     except Exception as exc:
         return fail(IngestionError(ErrorCode.EMBEDDING_FAILED, f"Embedding failed: {exc}"))
 
+    if on_progress:
+        on_progress("ready", 100, f"Indexed {len(chunks)} chunks")
     return IngestOutcome(path, FileStatus.INDEXED, file_id, chunks=len(chunks), warnings=warnings)
 
 
 def ingest_paths(
     paths: Sequence[Path], settings: Settings, embed_fn: EmbedFn, *, save: bool = True,
-    store: Optional[Store] = None,
+    store: Optional[Store] = None, on_progress: Optional[ProgressFn] = None,
 ) -> IngestReport:
     """Ingest files/folders into the configured store (the file backend unless `store` is given).
     Completed work is persisted even if a later file raises (e.g. Ctrl+C)."""
@@ -211,7 +269,7 @@ def ingest_paths(
         report = IngestReport()
         try:
             for path in files:
-                report.outcomes.append(ingest_file(path, settings, embed_fn, store, limits))
+                report.outcomes.append(ingest_file(path, settings, embed_fn, store, limits, on_progress=on_progress))
         finally:
             if save:
                 store.flush()

@@ -30,6 +30,7 @@ class ObjectStore(Protocol):
     def complete_multipart(self, upload: MultipartUpload, parts: list[tuple[int, str]]) -> None: ...
     def abort_multipart(self, upload: MultipartUpload) -> None: ...
     def open_object(self, object_key: str) -> BinaryIO: ...
+    def delete_object(self, object_key: str) -> None: ...
 
 
 class LocalObjectStore:
@@ -77,6 +78,12 @@ class LocalObjectStore:
         except OSError as exc:
             raise ObjectStoreError("Stored upload is unavailable.") from exc
 
+    def delete_object(self, object_key: str) -> None:
+        try:
+            (self.root / object_key).unlink(missing_ok=True)
+        except OSError as exc:
+            raise ObjectStoreError("Stored upload could not be deleted.") from exc
+
 
 class S3ObjectStore:
     """S3-compatible multipart adapter; boto3 is imported only when this backend is selected."""
@@ -116,6 +123,12 @@ class S3ObjectStore:
             return self.client.get_object(Bucket=self.bucket, Key=object_key)["Body"]
         except Exception as exc:  # boto3 exceptions vary across providers
             raise ObjectStoreError("Stored upload is unavailable.") from exc
+
+    def delete_object(self, object_key: str) -> None:
+        try:
+            self.client.delete_object(Bucket=self.bucket, Key=object_key)
+        except Exception as exc:  # boto3 exceptions vary by provider
+            raise ObjectStoreError("Stored upload could not be deleted.") from exc
 
 
 def create_object_store(settings: Settings) -> ObjectStore:

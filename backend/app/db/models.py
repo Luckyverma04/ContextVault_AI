@@ -193,6 +193,7 @@ class UploadJob(Base):
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="UPLOADING", server_default=sql_text("'UPLOADING'"))
     multipart_upload_id: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     multipart_parts: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default=sql_text("'[]'::jsonb"))
+    engine_mode: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
     error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now(), onupdate=_utcnow)

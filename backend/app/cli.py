@@ -32,7 +32,7 @@ from app.core.logging import setup_logging
 from app.ingestion import pipeline as ingest_pipeline
 from app.ingestion.manifest import ManifestError
 from app.ingestion.models import FileStatus, IngestionError
-from app.services import audio, index_store, ollama, transcription, transcripts
+from app.services import audio, index_store, llm, ollama, transcription, transcripts
 from app.services.answering import AnswerResult, answer_question
 from app.services.audio import AudioExtractionError
 from app.services.ollama import OllamaError
@@ -72,7 +72,7 @@ def cmd_embed(args, settings) -> int:
     store = get_store(settings)
     try:
         video_chunks, kept = store.replace_video_chunks(
-            lambda: index_store.build_index(items, settings, ollama.embed_texts)
+            lambda: index_store.build_index(items, settings, llm.embed_texts)
         )
         print(f"Indexed {video_chunks} chunks from {len(items)} videos -> {store.location}")
         if kept:
@@ -90,7 +90,7 @@ def cmd_ingest(args, settings) -> int:
         overrides["chunk_overlap_chars"] = args.chunk_overlap
     settings = dataclasses.replace(settings, **overrides)
 
-    report = ingest_pipeline.ingest_paths(args.paths, settings, ollama.embed_texts)
+    report = ingest_pipeline.ingest_paths(args.paths, settings, llm.embed_texts)
     for o in report.outcomes:
         detail = f"{o.chunks} chunk(s)" if o.status == FileStatus.INDEXED else o.message
         print(f"  [{o.status.value:9}] {ingest_pipeline.display_name(o.path.name)}  {detail}")

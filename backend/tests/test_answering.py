@@ -20,11 +20,13 @@ def test_format_timestamp():
     assert format_timestamp(3725) == "1:02:05"
 
 
-def test_prompt_numbers_excerpts_and_hides_metadata():
-    prompt = build_prompt("what is x?", [hit("alpha", title="secret_title"), hit("beta")])
-    assert "[1] alpha" in prompt and "[2] beta" in prompt
+def test_prompt_numbers_excerpts_and_shows_db_location():
+    prompt = build_prompt("what is x?", [hit("alpha", title="lecture_1", start=125.0, end=170.0), hit("beta")])
+    assert "[1] (" in prompt and "alpha" in prompt and "[2] (" in prompt and "beta" in prompt
     assert "what is x?" in prompt
-    assert "secret_title" not in prompt  # the model never sees titles, so it cannot misquote them
+    # Title and time range come from the database record, so the model can answer "when is it said?"
+    assert 'source: "lecture_1"' in prompt and "02:05 - 02:50" in prompt
+    assert "Never invent" in prompt
 
 
 def test_prompt_warns_about_injection():

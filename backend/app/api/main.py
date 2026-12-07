@@ -2,24 +2,25 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager, closing
+import dataclasses
 import logging
 import json
 import re
 from datetime import datetime, timezone
 from queue import Empty, Full, Queue
 from threading import Event, Thread
-from typing import Annotated
+from typing import Annotated, Literal
 import uuid
 from pathlib import Path
 import tempfile
 import shutil
 from collections.abc import Iterator
-from contextlib import closing
 
 from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi import UploadFile, File
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from app.api.auth import build_auth_service, get_current_user, get_db_session, require_admin
@@ -31,18 +32,27 @@ from app.services.answering import answer_question
 from app.services.history import add_message, record_audit
 from app.services.semantic_cache import get_cached_answer, knowledge_fingerprint, put_cached_answer
 from app.db.session import get_engine, get_session_factory
-from app.services import ollama
+from app.services import llm, ollama
+from app.services.study_kit import evaluate_viva_answer, generate_and_save_study_kit
 from app.ingestion import pipeline as ingest_pipeline
 from app.storage.base import StorageError
 from app.storage.postgres_store import PostgresStore
 from app.services.ollama import OllamaError
-from app.services.upload_jobs import enqueue_upload
+from app.services.gemini import GeminiError
+from app.services.upload_jobs import enqueue_upload, get_job_progress, recover_pending_jobs
 from app.storage.object_store import ObjectStoreError, create_object_store
 from sqlalchemy.orm import Session
 
 log = logging.getLogger(__name__)
 
-app = FastAPI(title="ContextVault AI API")
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    recover_pending_jobs(get_settings())
+    yield
+
+
+app = FastAPI(title="ContextVault AI API", lifespan=_lifespan)
 
 
 class LoginRequest(BaseModel):
@@ -59,12 +69,18 @@ class ConversationCreate(BaseModel):
     title: str = "New conversation"
 
 
+class ConversationRename(BaseModel):
+    title: str
+
+
 class MessageCreate(BaseModel):
     content: str
 
 
 class AskRequest(BaseModel):
     question: str
+    mode: Literal["auto", "gemini", "ollama"] | None = None
+    source: str | None = None
 
 
 class UploadCreateRequest(BaseModel):
@@ -72,6 +88,27 @@ class UploadCreateRequest(BaseModel):
     size_bytes: int
     content_type: str | None = None
     fingerprint: str | None = None
+
+
+class StudyKitRegenerateRequest(BaseModel):
+    mode: Literal["auto", "gemini", "ollama"] | None = None
+
+
+class StudyProgressUpdate(BaseModel):
+    quiz_score: int | None = None
+    quiz_total: int | None = None
+    mastered_card_ids: list[str] | None = None
+    review_card_ids: list[str] | None = None
+    viva_scores: dict[str, dict[str, object]] | None = None
+
+
+class VivaEvaluateRequest(BaseModel):
+    question: str
+    model_answer: str
+    user_answer: str
+    citations: list[dict[str, object]] = Field(default_factory=list)
+    mode: Literal["auto", "gemini", "ollama"] | None = None
+    question_id: str | None = None
 
 
 def _open_store(settings: Settings, owner_id: uuid.UUID | None = None) -> PostgresStore:
@@ -110,10 +147,12 @@ def _citation(source) -> dict[str, object]:
 
 
 def _storage_http_status(exc: StorageError) -> int:
-    """503 for an unusable/unreachable database, 404 for 'nothing indexed to search'."""
+    """503 for an unusable/unreachable database, 409 for embedding-model mismatch, 404 for empty index."""
     message = str(exc)
     if "PostgreSQL error while" in message or "not ready" in message:
         return status.HTTP_503_SERVICE_UNAVAILABLE
+    if "holds embeddings from model" in message:
+        return status.HTTP_409_CONFLICT
     return status.HTTP_404_NOT_FOUND
 
 
@@ -127,11 +166,16 @@ def _visible_upload(session: Session, job_id: uuid.UUID, user: User, *, lock: bo
 
 
 def _upload_details(job: UploadJob) -> dict[str, object]:
-    return {
+    payload: dict[str, object] = {
         "id": str(job.id), "name": job.original_name, "status": job.status,
         "bytes_received": job.bytes_received, "size_bytes": job.size_bytes,
         "next_part": len(job.multipart_parts or []) + 1, "error_message": job.error_message,
     }
+    if job.status in {"UPLOADED", "PROCESSING"}:
+        progress = get_job_progress(job.id)
+        if progress is not None:
+            payload.update(progress)
+    return payload
 
 
 @app.get("/uploads")
@@ -149,11 +193,229 @@ def list_documents(
     session: Annotated[Session, Depends(get_db_session)],
 ) -> list[dict[str, object]]:
     documents = select(Document).where(Document.owner_id == user.id).order_by(Document.ingested_at.desc())
-    return [
-        {"id": doc.file_id, "name": doc.name, "status": doc.status, "size_bytes": doc.size_bytes,
-         "chunks": doc.chunk_count, "error_message": doc.error_message}
-        for doc in session.scalars(documents)
-    ]
+    results: list[dict[str, object]] = []
+    for doc in session.scalars(documents):
+        item: dict[str, object] = {
+            "id": doc.file_id, "name": doc.name, "status": doc.status, "size_bytes": doc.size_bytes,
+            "chunks": doc.chunk_count, "error_message": doc.error_message,
+        }
+        meta = doc.extra_metadata or {}
+        kit = meta.get("study_kit")
+        if "study_kit_status" in meta or isinstance(kit, dict) or "study_progress" in meta:
+            item["study_kit_status"] = meta.get("study_kit_status") or ("ready" if isinstance(kit, dict) else "pending")
+            if isinstance(kit, dict):
+                item["study_stats"] = {
+                    "mcqs": len(kit.get("mcqs") or []),
+                    "flashcards": len(kit.get("flashcards") or []),
+                    "viva": len(kit.get("viva_questions") or []),
+                }
+            if isinstance(meta.get("study_progress"), dict):
+                item["study_progress"] = meta["study_progress"]
+        results.append(item)
+    return results
+
+
+def _owned_document(session: Session, file_id: str, user: User, *, lock: bool = False) -> Document:
+    document = session.get(Document, file_id, with_for_update=True) if lock else session.get(Document, file_id)
+    if document is None or (not user.is_admin and document.owner_id != user.id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
+    return document
+
+
+@app.get("/documents/{file_id}/study-kit")
+def get_study_kit(
+    file_id: str,
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+) -> dict[str, object]:
+    document = _owned_document(session, file_id, user)
+    meta = document.extra_metadata or {}
+    kit = meta.get("study_kit")
+    return {
+        "file_id": document.file_id,
+        "document_name": document.name,
+        "status": meta.get("study_kit_status") or ("ready" if isinstance(kit, dict) else "missing"),
+        "error": meta.get("study_kit_error"),
+        "study_kit": kit if isinstance(kit, dict) else None,
+        "progress": meta.get("study_progress") if isinstance(meta.get("study_progress"), dict) else {},
+    }
+
+
+@app.post("/documents/{file_id}/study-kit/regenerate")
+def regenerate_study_kit(
+    file_id: str,
+    payload: StudyKitRegenerateRequest,
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, object]:
+    document = _owned_document(session, file_id, user, lock=True)
+    gen_settings = settings
+    if payload.mode in {"auto", "gemini", "ollama"}:
+        if payload.mode == "gemini" and not settings.gemini_api_key:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="GEMINI_API_KEY is not configured.")
+        gen_settings = dataclasses.replace(settings, llm_provider=payload.mode)
+    try:
+        kit = generate_and_save_study_kit(session, document, gen_settings)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from None
+    except (OllamaError, GeminiError) as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from None
+    meta = document.extra_metadata or {}
+    return {
+        "file_id": document.file_id,
+        "document_name": document.name,
+        "status": "ready",
+        "error": None,
+        "study_kit": kit,
+        "progress": meta.get("study_progress") if isinstance(meta.get("study_progress"), dict) else {},
+    }
+
+
+@app.put("/documents/{file_id}/study-progress")
+def update_study_progress(
+    file_id: str,
+    payload: StudyProgressUpdate,
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+) -> dict[str, object]:
+    if payload.quiz_score is not None or payload.quiz_total is not None:
+        if payload.quiz_score is None or payload.quiz_total is None or payload.quiz_total <= 0:
+            raise HTTPException(status_code=422, detail="quiz_score and a positive quiz_total must be provided together.")
+        if payload.quiz_score < 0 or payload.quiz_score > payload.quiz_total:
+            raise HTTPException(status_code=422, detail="quiz_score must be between 0 and quiz_total.")
+    document = _owned_document(session, file_id, user, lock=True)
+    meta = dict(document.extra_metadata or {})
+    progress = dict(meta.get("study_progress") or {})
+    if payload.quiz_score is not None and payload.quiz_total:
+        prev_best = int(progress.get("best_quiz_pct") or 0)
+        pct = round((max(0, payload.quiz_score) / max(1, payload.quiz_total)) * 100)
+        progress["last_quiz_score"] = payload.quiz_score
+        progress["last_quiz_total"] = payload.quiz_total
+        progress["best_quiz_pct"] = max(prev_best, pct)
+        progress["attempts"] = int(progress.get("attempts") or 0) + 1
+    if payload.mastered_card_ids is not None:
+        progress["mastered_card_ids"] = payload.mastered_card_ids[:50]
+    if payload.review_card_ids is not None:
+        progress["review_card_ids"] = payload.review_card_ids[:50]
+    if payload.viva_scores is not None:
+        existing_viva = dict(progress.get("viva_scores") or {})
+        for qid, entry in list(payload.viva_scores.items())[:50]:
+            if isinstance(entry, dict) and "score" in entry:
+                try:
+                    score = int(entry["score"])
+                except (TypeError, ValueError):
+                    raise HTTPException(status_code=422, detail="Each viva score must be an integer from 0 to 10.") from None
+                if not 0 <= score <= 10:
+                    raise HTTPException(status_code=422, detail="Each viva score must be an integer from 0 to 10.")
+                existing_viva[str(qid)] = {"score": score, "verdict": str(entry.get("verdict") or "")}
+        progress["viva_scores"] = existing_viva
+    meta["study_progress"] = progress
+    document.extra_metadata = meta
+    session.commit()
+    return {"file_id": document.file_id, "progress": progress}
+
+
+@app.post("/documents/{file_id}/viva/evaluate")
+def evaluate_viva(
+    file_id: str,
+    payload: VivaEvaluateRequest,
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, object]:
+    question = payload.question.strip()
+    model_answer = payload.model_answer.strip()
+    user_answer = payload.user_answer.strip()
+    if not question or not model_answer or not user_answer:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Question, model answer, and your answer must not be empty.",
+        )
+    if max(len(question), len(model_answer), len(user_answer)) > 12000:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Question, model answer, and your answer must each be 12,000 characters or less.",
+        )
+
+    document = _owned_document(session, file_id, user, lock=True)
+    eval_settings = settings
+    if payload.mode in {"auto", "gemini", "ollama"}:
+        if payload.mode == "gemini" and not settings.gemini_api_key:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="GEMINI_API_KEY is not configured.")
+        eval_settings = dataclasses.replace(settings, llm_provider=payload.mode)
+
+    try:
+        evaluation = evaluate_viva_answer(
+            session,
+            document,
+            question=question,
+            model_answer=model_answer,
+            user_answer=user_answer,
+            citations=payload.citations,
+            settings=eval_settings,
+        )
+    except (OllamaError, GeminiError) as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from None
+
+    meta = dict(document.extra_metadata or {})
+    progress = dict(meta.get("study_progress") or {})
+    if payload.question_id:
+        viva_scores = dict(progress.get("viva_scores") or {})
+        viva_scores[payload.question_id] = {
+            "score": evaluation["score"],
+            "verdict": evaluation["verdict"],
+        }
+        progress["viva_scores"] = viva_scores
+        meta["study_progress"] = progress
+        document.extra_metadata = meta
+    record_audit(
+        session,
+        actor_user_id=user.id,
+        action="viva.evaluated",
+        resource_type="document",
+        resource_id=document.file_id,
+        metadata={"score": evaluation["score"], "verdict": evaluation["verdict"]},
+    )
+    session.commit()
+    return {**evaluation, "progress": progress}
+
+
+@app.delete("/documents/{file_id}")
+def delete_document(
+    file_id: str,
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, str]:
+    document = session.get(Document, file_id)
+    if document is None or (not user.is_admin and document.owner_id != user.id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
+    name = document.name
+    upload_job = None
+    raw_job_id = (document.extra_metadata or {}).get("preview_upload_job")
+    try:
+        if raw_job_id:
+            upload_job = session.get(UploadJob, uuid.UUID(str(raw_job_id)))
+    except (ValueError, TypeError, AttributeError):
+        upload_job = None
+    if upload_job is not None and upload_job.owner_id == document.owner_id:
+        try:
+            create_object_store(settings).delete_object(upload_job.object_key)
+        except ObjectStoreError as exc:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from None
+        session.delete(upload_job)
+    session.delete(document)
+    record_audit(
+        session,
+        actor_user_id=user.id,
+        action="document.deleted",
+        resource_type="document",
+        resource_id=file_id,
+        metadata={"name_length": len(name)},
+    )
+    session.commit()
+    return {"deleted": file_id}
 
 
 _PREVIEW_TYPES = {
@@ -259,6 +521,7 @@ def complete_upload(
     user: Annotated[User, Depends(get_current_user)],
     session: Annotated[Session, Depends(get_db_session)],
     settings: Annotated[Settings, Depends(get_settings)],
+    mode: Literal["auto", "gemini", "ollama"] | None = None,
 ) -> dict[str, object]:
     job = _visible_upload(session, job_id, user, lock=True)
     if job is None:
@@ -267,6 +530,8 @@ def complete_upload(
         return _upload_details(job)
     if job.bytes_received != job.size_bytes or not job.multipart_upload_id:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Upload is incomplete.")
+    if mode == "gemini" and not settings.gemini_api_key:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="GEMINI_API_KEY is not configured.")
     try:
         multipart = type("Multipart", (), {"upload_id": job.multipart_upload_id, "object_key": job.object_key})()
         parts = [(int(item["part_number"]), str(item["etag"])) for item in job.multipart_parts]
@@ -274,8 +539,9 @@ def complete_upload(
     except (KeyError, ObjectStoreError) as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Could not finalize upload.") from exc
     job.status = "UPLOADED"
+    job.engine_mode = mode or "auto"
     session.commit()
-    enqueue_upload(job.id, settings)
+    enqueue_upload(job.id, settings, engine_mode=job.engine_mode)
     return {"id": str(job.id), "status": job.status, "message": "Uploaded; processing continues in background."}
 
 
@@ -306,7 +572,7 @@ def upload_document(
         temp_path = Path(temp_dir) / original_name
         with temp_path.open("wb") as temp:
             shutil.copyfileobj(upload.file, temp)
-        report = ingest_pipeline.ingest_paths([temp_path], settings, ollama.embed_texts, store=store)
+        report = ingest_pipeline.ingest_paths([temp_path], settings, llm.embed_texts, store=store)
         outcome = report.outcomes[0] if report.outcomes else None
         if outcome is None:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="No file was processed.")
@@ -381,6 +647,33 @@ def admin_me(user: Annotated[User, Depends(require_admin)]) -> dict[str, object]
     return {"id": str(user.id), "email": user.email, "is_admin": user.is_admin}
 
 
+@app.get("/system/ai-config")
+def get_ai_config(
+    _user: Annotated[User, Depends(get_current_user)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, object]:
+    gemini_ready = bool(settings.gemini_api_key)
+    active_llm = "gemini" if llm.uses_gemini_for_generation(settings) else "ollama"
+    if settings.embed_provider == "gemini" and active_llm == "gemini":
+        mode = "cloud"
+    elif settings.embed_provider == "ollama" and active_llm == "ollama":
+        mode = "local"
+    else:
+        mode = "hybrid"
+    return {
+        "mode": mode,
+        "llm_provider": settings.llm_provider,
+        "active_llm_provider": active_llm,
+        "embed_provider": settings.embed_provider,
+        "gemini_configured": gemini_ready,
+        "gemini_model": settings.gemini_model,
+        "ollama_llm_model": settings.llm_model,
+        "embed_model": settings.embed_model,
+        "top_k": settings.top_k,
+        "min_score": settings.min_score,
+    }
+
+
 @app.post("/conversations")
 def create_conversation(
     payload: ConversationCreate,
@@ -414,6 +707,42 @@ def list_conversations(
         {"id": str(item.id), "title": item.title, "owner_id": str(item.owner_id) if item.owner_id else None}
         for item in session.execute(statement).scalars()
     ]
+
+
+@app.patch("/conversations/{conversation_id}")
+def rename_conversation(
+    conversation_id: uuid.UUID,
+    payload: ConversationRename,
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+) -> dict[str, object]:
+    conversation = _conversation_for_user(session, conversation_id, user)
+    title = payload.title.strip()
+    if not title:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Title must not be empty.")
+    conversation.title = title[:200]
+    conversation.updated_at = datetime.now(timezone.utc)
+    session.commit()
+    return {"id": str(conversation.id), "title": conversation.title}
+
+
+@app.delete("/conversations/{conversation_id}")
+def delete_conversation(
+    conversation_id: uuid.UUID,
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+) -> dict[str, str]:
+    conversation = _conversation_for_user(session, conversation_id, user)
+    session.delete(conversation)
+    record_audit(
+        session,
+        actor_user_id=user.id,
+        action="conversation.deleted",
+        resource_type="conversation",
+        resource_id=str(conversation_id),
+    )
+    session.commit()
+    return {"deleted": str(conversation_id)}
 
 
 @app.get("/conversations/{conversation_id}/messages")
@@ -493,7 +822,7 @@ def stream_answer(
 
         def generate(prompt, config):
             chunks = []
-            with closing(ollama.generate_tokens(prompt, config)) as tokens:
+            with closing(llm.generate_tokens(prompt, config)) as tokens:
                 for token in tokens:
                     if disconnected.is_set():
                         raise OllamaError("The client disconnected.")
@@ -536,7 +865,7 @@ def stream_answer(
     return StreamingResponse(stream(), media_type="application/x-ndjson", headers={"Cache-Control": "no-store"})
 
 
-def _ask(conversation_id, payload, user, session, settings, *, generate=ollama.generate):
+def _ask(conversation_id, payload, user, session, settings, *, generate=llm.generate):
     conversation = _conversation_for_user(session, conversation_id, user)
     question = payload.question.strip()
     if not question:
@@ -544,22 +873,33 @@ def _ask(conversation_id, payload, user, session, settings, *, generate=ollama.g
     if settings.storage_backend != "postgres":
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Authenticated API requires PostgreSQL storage.")
 
+    requested_mode = getattr(payload, "mode", None)
+    if requested_mode in {"auto", "gemini", "ollama"} and requested_mode != settings.llm_provider:
+        if requested_mode == "gemini" and not settings.gemini_api_key:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="GEMINI_API_KEY is not configured.")
+        settings = dataclasses.replace(settings, llm_provider=requested_mode)
+
+    prior_rows = sorted(getattr(conversation, "messages", None) or [], key=lambda msg: msg.id)
+    history = [{"role": msg.role, "content": msg.content} for msg in prior_rows]
+
     store = _open_store(settings)
     try:
         try:
             store.ensure_ready()  # database down / schema not migrated: 503, not 404
         except StorageError as exc:
-            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from None
+            raise HTTPException(status_code=_storage_http_status(exc), detail=str(exc)) from None
 
         cache_owner = None if user.is_admin else user.id
-        use_cache = settings.semantic_cache_enabled and cache_owner is not None
+        source_filter = (getattr(payload, "source", None) or "").strip() or None
+        # Multi-turn follow-up questions and document-scoped chats skip the vault-wide cache.
+        use_cache = settings.semantic_cache_enabled and cache_owner is not None and not history and source_filter is None
         cache_hit = False
         result = None
         query_vector = None
         fingerprint = None
 
         if use_cache:
-            query_vector = ollama.embed_query(question, settings)
+            query_vector = llm.embed_query(question, settings)
             try:
                 with store.transaction("checking semantic answer cache") as cache_session:
                     fingerprint = knowledge_fingerprint(cache_session, cache_owner, settings)
@@ -574,15 +914,24 @@ def _ask(conversation_id, payload, user, session, settings, *, generate=ollama.g
             cache_hit = result is not None
 
         if result is None:
-            index = store.open_search(owner_id=cache_owner, include_unowned=user.is_admin)
+            try:
+                index = (
+                    store.open_search(source_filter, owner_id=cache_owner, include_unowned=user.is_admin)
+                    if source_filter is not None
+                    else store.open_search(owner_id=cache_owner, include_unowned=user.is_admin)
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from None
+            answer_kwargs = {"history": history} if history else {}
             if use_cache:
                 result = answer_question(
                     question, index, settings,
                     embed_query_fn=lambda _question, _settings: query_vector,
                     generate_fn=generate,
+                    **answer_kwargs,
                 )
             else:
-                result = answer_question(question, index, settings, generate_fn=generate)
+                result = answer_question(question, index, settings, generate_fn=generate, **answer_kwargs)
             if use_cache and fingerprint is not None and result.grounded:
                 try:
                     with store.transaction("storing semantic answer cache") as cache_session:
