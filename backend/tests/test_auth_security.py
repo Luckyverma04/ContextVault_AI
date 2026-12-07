@@ -26,6 +26,12 @@ def test_jwt_round_trip_and_signature_validation():
         codec.decode(token[:-1] + ("a" if token[-1] != "a" else "b"))
 
 
+def test_jwt_rejects_noncanonical_signature_padding():
+    codec = JWTCodec("x" * 32, clock=lambda: 1_000)
+    with pytest.raises(AuthenticationError):
+        codec.decode(codec.encode("user-1", 4) + "=")
+
+
 def test_jwt_expiry_and_secret_requirements():
     with pytest.raises(ValueError):
         JWTCodec("short")
