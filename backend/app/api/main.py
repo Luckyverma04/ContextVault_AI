@@ -1,15 +1,23 @@
-"""Minimal FastAPI application for authenticated API smoke tests and adapters."""
+﻿"""Minimal FastAPI application for authenticated API smoke tests and adapters."""
 from __future__ import annotations
 
+import asyncio
 import logging
+import json
+import re
+from datetime import datetime, timezone
+from queue import Empty, Full, Queue
+from threading import Event, Thread
 from typing import Annotated
 import uuid
 from pathlib import Path
 import tempfile
 import shutil
+from contextlib import closing
 
 from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi import UploadFile, File
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import select
 
@@ -17,11 +25,11 @@ from app.api.auth import build_auth_service, get_current_user, get_db_session, r
 from app.auth.security import AuthenticationError
 from app.core.config import Settings, get_settings
 from app.db.models import User, UploadJob
-from app.db.models import Conversation
+from app.db.models import Conversation, Document
 from app.services.answering import answer_question
 from app.services.history import add_message, record_audit
 from app.services.semantic_cache import get_cached_answer, knowledge_fingerprint, put_cached_answer
-from app.db.session import get_engine
+from app.db.session import get_engine, get_session_factory
 from app.services import ollama
 from app.ingestion import pipeline as ingest_pipeline
 from app.storage.base import StorageError
@@ -62,6 +70,7 @@ class UploadCreateRequest(BaseModel):
     filename: str
     size_bytes: int
     content_type: str | None = None
+    fingerprint: str | None = None
 
 
 def _open_store(settings: Settings, owner_id: uuid.UUID | None = None) -> PostgresStore:
@@ -107,11 +116,43 @@ def _storage_http_status(exc: StorageError) -> int:
     return status.HTTP_404_NOT_FOUND
 
 
-def _visible_upload(session: Session, job_id: uuid.UUID, user: User) -> UploadJob | None:
+def _visible_upload(session: Session, job_id: uuid.UUID, user: User, *, lock: bool = False) -> UploadJob | None:
     statement = select(UploadJob).where(UploadJob.id == job_id)
     if not user.is_admin:
         statement = statement.where(UploadJob.owner_id == user.id)
+    if lock:
+        statement = statement.with_for_update()
     return session.execute(statement).scalar_one_or_none()
+
+
+def _upload_details(job: UploadJob) -> dict[str, object]:
+    return {
+        "id": str(job.id), "name": job.original_name, "status": job.status,
+        "bytes_received": job.bytes_received, "size_bytes": job.size_bytes,
+        "next_part": len(job.multipart_parts or []) + 1, "error_message": job.error_message,
+    }
+
+
+@app.get("/uploads")
+def list_uploads(
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+) -> list[dict[str, object]]:
+    jobs = select(UploadJob).where(UploadJob.owner_id == user.id).order_by(UploadJob.created_at.desc())
+    return [_upload_details(job) for job in session.scalars(jobs)]
+
+
+@app.get("/documents")
+def list_documents(
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+) -> list[dict[str, object]]:
+    documents = select(Document).where(Document.owner_id == user.id).order_by(Document.ingested_at.desc())
+    return [
+        {"id": doc.file_id, "name": doc.name, "status": doc.status, "size_bytes": doc.size_bytes,
+         "chunks": doc.chunk_count, "error_message": doc.error_message}
+        for doc in session.scalars(documents)
+    ]
 
 
 @app.post("/uploads", status_code=status.HTTP_201_CREATED)
@@ -121,10 +162,14 @@ def create_upload_job(
     session: Annotated[Session, Depends(get_db_session)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> dict[str, object]:
-    filename = Path(payload.filename).name.strip()
-    if not filename or payload.size_bytes < 0 or payload.size_bytes > settings.max_file_bytes:
+    filename = _safe_upload_name(payload.filename)
+    if not filename or not 0 < payload.size_bytes <= settings.max_file_bytes:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid upload metadata.")
-    object_key = f"{settings.s3_prefix}/{user.id}/{uuid.uuid4().hex}/{filename}"
+    fingerprint = payload.fingerprint
+    if fingerprint is not None and not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+        raise HTTPException(status_code=422, detail="Invalid upload fingerprint.")
+    folder = f"{uuid.uuid4().hex}-{fingerprint}" if fingerprint else uuid.uuid4().hex
+    object_key = f"{settings.s3_prefix}/{user.id}/{folder}/{filename}"
     try:
         multipart = create_object_store(settings).start_multipart(object_key, payload.content_type)
     except ObjectStoreError as exc:
@@ -133,11 +178,11 @@ def create_upload_job(
                     size_bytes=payload.size_bytes, multipart_upload_id=multipart.upload_id)
     session.add(job)
     session.commit()
-    return {"id": str(job.id), "status": job.status, "bytes_received": job.bytes_received, "size_bytes": job.size_bytes}
+    return _upload_details(job)
 
 
 @app.put("/uploads/{job_id}/chunks")
-async def upload_chunk(
+def upload_chunk(
     job_id: uuid.UUID,
     chunk: Annotated[UploadFile, File(...)],
     part_number: int,
@@ -146,12 +191,12 @@ async def upload_chunk(
     session: Annotated[Session, Depends(get_db_session)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> dict[str, object]:
-    job = _visible_upload(session, job_id, user)
+    job = _visible_upload(session, job_id, user, lock=True)
     if job is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Upload job not found.")
-    if job.status != "UPLOADING" or part_number < 1 or offset != job.bytes_received:
+    if job.status != "UPLOADING" or part_number != len(job.multipart_parts or []) + 1 or offset != job.bytes_received:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Chunk offset does not match the upload checkpoint.")
-    body = await chunk.read()
+    body = chunk.file.read(job.size_bytes - job.bytes_received + 1)
     if not body or job.bytes_received + len(body) > job.size_bytes:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Chunk exceeds the declared upload size.")
     try:
@@ -162,7 +207,7 @@ async def upload_chunk(
     job.bytes_received += len(body)
     job.multipart_parts = [*(job.multipart_parts or []), {"part_number": part_number, "etag": etag}]
     session.commit()
-    return {"id": str(job.id), "status": job.status, "bytes_received": job.bytes_received, "size_bytes": job.size_bytes}
+    return _upload_details(job)
 
 
 @app.post("/uploads/{job_id}/complete")
@@ -172,9 +217,11 @@ def complete_upload(
     session: Annotated[Session, Depends(get_db_session)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> dict[str, object]:
-    job = _visible_upload(session, job_id, user)
+    job = _visible_upload(session, job_id, user, lock=True)
     if job is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Upload job not found.")
+    if job.status != "UPLOADING":
+        return _upload_details(job)
     if job.bytes_received != job.size_bytes or not job.multipart_upload_id:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Upload is incomplete.")
     try:
@@ -194,7 +241,9 @@ def get_upload_status(job_id: uuid.UUID, user: Annotated[User, Depends(get_curre
     job = _visible_upload(session, job_id, user)
     if job is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Upload job not found.")
-    return {"id": str(job.id), "status": job.status, "bytes_received": job.bytes_received, "size_bytes": job.size_bytes, "error_message": job.error_message}
+    folder = job.object_key.rpartition("/")[0].rpartition("/")[2]
+    match = re.fullmatch(r"[0-9a-f]{32}-([0-9a-f]{64})", folder)
+    return {**_upload_details(job), "fingerprint": match[1] if match else None}
 
 
 @app.post("/documents/upload")
@@ -333,7 +382,7 @@ def list_messages(
     conversation = _conversation_for_user(session, conversation_id, user)
     return [
         {"id": item.id, "role": item.role, "content": item.content, "citations": item.citations}
-        for item in conversation.messages
+        for item in sorted(conversation.messages, key=lambda message: message.id)
     ]
 
 
@@ -369,6 +418,82 @@ def ask(
     session: Annotated[Session, Depends(get_db_session)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> dict[str, object]:
+    return _ask(conversation_id, payload, user, session, settings)
+
+
+@app.post("/conversations/{conversation_id}/ask/stream")
+def stream_answer(
+    conversation_id: uuid.UUID,
+    payload: AskRequest,
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> StreamingResponse:
+    user_id, token_version = user.id, user.token_version
+    # Release the authentication connection before the worker opens its own session.
+    session.close()
+
+    async def stream():
+        loop = asyncio.get_running_loop()
+        ready = asyncio.Event()
+        events: Queue[dict] = Queue(maxsize=32)
+        disconnected = Event()
+
+        def emit(event: dict) -> None:
+            while not disconnected.is_set():
+                try:
+                    events.put(event, timeout=0.2)
+                    loop.call_soon_threadsafe(ready.set)
+                    return
+                except Full:
+                    continue
+
+        def generate(prompt, config):
+            chunks = []
+            with closing(ollama.generate_tokens(prompt, config)) as tokens:
+                for token in tokens:
+                    if disconnected.is_set():
+                        raise OllamaError("The client disconnected.")
+                    chunks.append(token)
+                    emit({"type": "delta", "text": token})
+            return "".join(chunks).strip()
+
+        def answer() -> None:
+            try:
+                with get_session_factory()() as worker_session:
+                    actor = worker_session.get(User, user_id)
+                    if actor is None or not actor.is_active or actor.token_version != token_version:
+                        raise HTTPException(status_code=401, detail="Authentication required.")
+                    result = _ask(conversation_id, payload, actor, worker_session, settings, generate=generate)
+                    emit({"type": "answer", "result": result})
+            except HTTPException as exc:
+                emit({"type": "error", "status": exc.status_code, "detail": exc.detail})
+            except Exception:
+                log.exception("Streaming answer failed.")
+                emit({"type": "error", "status": 500, "detail": "Could not complete the answer."})
+
+        Thread(target=answer, name="contextvault-answer", daemon=True).start()
+        try:
+            while True:
+                ready.clear()
+                try:
+                    event = events.get_nowait()
+                except Empty:
+                    try:
+                        await asyncio.wait_for(ready.wait(), timeout=5)
+                    except TimeoutError:
+                        yield "\n"
+                    continue
+                yield json.dumps(event) + "\n"
+                if event["type"] != "delta":
+                    return
+        finally:
+            disconnected.set()
+
+    return StreamingResponse(stream(), media_type="application/x-ndjson", headers={"Cache-Control": "no-store"})
+
+
+def _ask(conversation_id, payload, user, session, settings, *, generate=ollama.generate):
     conversation = _conversation_for_user(session, conversation_id, user)
     question = payload.question.strip()
     if not question:
@@ -411,9 +536,10 @@ def ask(
                 result = answer_question(
                     question, index, settings,
                     embed_query_fn=lambda _question, _settings: query_vector,
+                    generate_fn=generate,
                 )
             else:
-                result = answer_question(question, index, settings)
+                result = answer_question(question, index, settings, generate_fn=generate)
             if use_cache and fingerprint is not None and result.grounded:
                 try:
                     with store.transaction("storing semantic answer cache") as cache_session:
@@ -431,6 +557,7 @@ def ask(
         cited_sources = [_citation(source) for source in result.sources]
         retrieved_sources = [_citation(source) for source in result.retrieved]
         add_message(session, conversation, role="assistant", content=result.answer, citations=cited_sources or retrieved_sources)
+        conversation.updated_at = datetime.now(timezone.utc)
         record_audit(
             session,
             actor_user_id=user.id,

@@ -1,6 +1,8 @@
 """Thin, well-behaved client for the local Ollama server."""
 from __future__ import annotations
 
+from collections.abc import Iterator
+import json
 import numpy as np
 import requests
 
@@ -62,3 +64,27 @@ def generate(prompt: str, settings: Settings) -> str:
     if answer is None:
         raise OllamaError("Ollama returned no 'response' field.")
     return answer.strip()
+
+
+def generate_tokens(prompt: str, settings: Settings) -> Iterator[str]:
+    """Yield model text until Ollama confirms completion."""
+    try:
+        with requests.post(
+            f"{settings.ollama_url}/api/generate",
+            json={"model": settings.llm_model, "prompt": prompt, "stream": True},
+            stream=True, timeout=settings.request_timeout,
+        ) as response:
+            response.raise_for_status()
+            for line in response.iter_lines(chunk_size=1):
+                if not line:
+                    continue
+                event = json.loads(line)
+                if event.get("error"):
+                    raise OllamaError("Ollama could not generate an answer.")
+                if event.get("response"):
+                    yield event["response"]
+                if event.get("done"):
+                    return
+    except (requests.RequestException, ValueError) as exc:
+        raise OllamaError("The connection to Ollama failed while generating an answer.") from exc
+    raise OllamaError("Ollama ended the response before completing the answer.")

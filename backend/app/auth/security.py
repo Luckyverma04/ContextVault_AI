@@ -120,7 +120,8 @@ class JWTCodec:
             encoded_header, encoded_claims, encoded_signature = token.split(".", 2)
             signing_input = f"{encoded_header}.{encoded_claims}".encode("ascii")
             expected = hmac.new(self._secret, signing_input, hashlib.sha256).digest()
-            if not hmac.compare_digest(expected, _b64decode(encoded_signature)):
+            # Compare the canonical, unpadded representation, including unused final bits.
+            if not hmac.compare_digest(_b64encode(expected), encoded_signature):
                 raise AuthenticationError("Invalid access token.")
             header = json.loads(_b64decode(encoded_header))
             claims: dict[str, Any] = json.loads(_b64decode(encoded_claims))
