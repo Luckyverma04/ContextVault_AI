@@ -33,7 +33,7 @@ from app.services.history import add_message, record_audit
 from app.services.semantic_cache import get_cached_answer, knowledge_fingerprint, put_cached_answer
 from app.db.session import get_engine, get_session_factory
 from app.services import llm, ollama
-from app.services.study_kit import evaluate_viva_answer, generate_and_save_study_kit
+from app.services.study_kit import evaluate_viva_answer, generate_and_save_study_kit, generate_weak_spot_drill
 from app.ingestion import pipeline as ingest_pipeline
 from app.storage.base import StorageError
 from app.storage.postgres_store import PostgresStore
@@ -99,7 +99,13 @@ class StudyProgressUpdate(BaseModel):
     quiz_total: int | None = None
     mastered_card_ids: list[str] | None = None
     review_card_ids: list[str] | None = None
+    needs_review_cards: list[str] | None = None
+    missed_mcqs: list[str] | None = None
     viva_scores: dict[str, dict[str, object]] | None = None
+
+
+class WeakSpotDrillRequest(BaseModel):
+    mode: Literal["auto", "gemini", "ollama"] | None = None
 
 
 class VivaEvaluateRequest(BaseModel):
@@ -286,7 +292,7 @@ def update_study_progress(
             raise HTTPException(status_code=422, detail="quiz_score must be between 0 and quiz_total.")
     document = _owned_document(session, file_id, user, lock=True)
     meta = dict(document.extra_metadata or {})
-    progress = dict(meta.get("study_progress") or {})
+    progress = dict(meta["study_progress"]) if isinstance(meta.get("study_progress"), dict) else {}
     if payload.quiz_score is not None and payload.quiz_total:
         prev_best = int(progress.get("best_quiz_pct") or 0)
         pct = round((max(0, payload.quiz_score) / max(1, payload.quiz_total)) * 100)
@@ -296,8 +302,16 @@ def update_study_progress(
         progress["attempts"] = int(progress.get("attempts") or 0) + 1
     if payload.mastered_card_ids is not None:
         progress["mastered_card_ids"] = payload.mastered_card_ids[:50]
-    if payload.review_card_ids is not None:
-        progress["review_card_ids"] = payload.review_card_ids[:50]
+    if payload.review_card_ids is not None or payload.needs_review_cards is not None:
+        review_list = (
+            payload.needs_review_cards
+            if payload.needs_review_cards is not None
+            else payload.review_card_ids
+        ) or []
+        progress["review_card_ids"] = list(dict.fromkeys(review_list))[:50]
+        progress["needs_review_cards"] = progress["review_card_ids"]
+    if payload.missed_mcqs is not None:
+        progress["missed_mcqs"] = list(dict.fromkeys(payload.missed_mcqs))[:50]
     if payload.viva_scores is not None:
         existing_viva = dict(progress.get("viva_scores") or {})
         for qid, entry in list(payload.viva_scores.items())[:50]:
@@ -379,6 +393,43 @@ def evaluate_viva(
     )
     session.commit()
     return {**evaluation, "progress": progress}
+
+
+@app.post("/documents/{file_id}/study-kit/weak-spot-drill")
+def weak_spot_drill(
+    file_id: str,
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    payload: WeakSpotDrillRequest | None = None,
+) -> dict[str, object]:
+    document = _owned_document(session, file_id, user, lock=True)
+    gen_settings = settings
+    mode = payload.mode if payload is not None else None
+    if mode in {"auto", "gemini", "ollama"}:
+        if mode == "gemini" and not settings.gemini_api_key:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="GEMINI_API_KEY is not configured.")
+        gen_settings = dataclasses.replace(settings, llm_provider=mode)
+
+    try:
+        drill = generate_weak_spot_drill(session, document, gen_settings)
+    except (OllamaError, GeminiError) as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from None
+
+    record_audit(
+        session,
+        actor_user_id=user.id,
+        action="study_kit.weak_spot_drill",
+        resource_type="document",
+        resource_id=document.file_id,
+        metadata={
+            "has_weak_spots": bool(drill.get("has_weak_spots")),
+            "mcq_count": len(drill.get("mcqs") or []),
+            "flashcard_count": len(drill.get("flashcards") or []),
+        },
+    )
+    session.commit()
+    return drill
 
 
 @app.delete("/documents/{file_id}")
