@@ -8,6 +8,7 @@ import logging
 import json
 import re
 from datetime import datetime, timezone
+import hashlib
 from queue import Empty, Full, Queue
 from threading import Event, Thread
 from typing import Annotated, Literal
@@ -17,9 +18,9 @@ import tempfile
 import shutil
 from collections.abc import Iterator
 
-from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi import UploadFile, File
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
@@ -28,12 +29,22 @@ from app.auth.security import AuthenticationError
 from app.core.config import Settings, get_settings
 from app.db.models import User, UploadJob
 from app.db.models import Conversation, Document
+from app.ingestion.models import FileStatus
 from app.services.answering import answer_question
 from app.services.history import add_message, record_audit
 from app.services.semantic_cache import get_cached_answer, knowledge_fingerprint, put_cached_answer
 from app.db.session import get_engine, get_session_factory
 from app.services import llm, ollama
-from app.services.study_kit import evaluate_viva_answer, generate_and_save_study_kit, generate_weak_spot_drill
+from app.services.study_kit import (
+    STUDY_DECK_SOURCE_TYPE,
+    evaluate_viva_answer,
+    export_study_kit_anki_csv,
+    export_study_kit_markdown,
+    generate_and_save_study_kit,
+    generate_multi_doc_study_kit,
+    generate_weak_spot_drill,
+    safe_export_filename,
+)
 from app.ingestion import pipeline as ingest_pipeline
 from app.storage.base import StorageError
 from app.storage.postgres_store import PostgresStore
@@ -105,6 +116,12 @@ class StudyProgressUpdate(BaseModel):
 
 
 class WeakSpotDrillRequest(BaseModel):
+    mode: Literal["auto", "gemini", "ollama"] | None = None
+
+
+class StudyDeckCreateRequest(BaseModel):
+    title: str
+    file_ids: list[str]
     mode: Literal["auto", "gemini", "ollama"] | None = None
 
 
@@ -201,6 +218,8 @@ def list_documents(
     documents = select(Document).where(Document.owner_id == user.id).order_by(Document.ingested_at.desc())
     results: list[dict[str, object]] = []
     for doc in session.scalars(documents):
+        if doc.source_type == STUDY_DECK_SOURCE_TYPE:
+            continue
         item: dict[str, object] = {
             "id": doc.file_id, "name": doc.name, "status": doc.status, "size_bytes": doc.size_bytes,
             "chunks": doc.chunk_count, "error_message": doc.error_message,
@@ -262,7 +281,31 @@ def regenerate_study_kit(
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="GEMINI_API_KEY is not configured.")
         gen_settings = dataclasses.replace(settings, llm_provider=payload.mode)
     try:
-        kit = generate_and_save_study_kit(session, document, gen_settings)
+        if document.source_type == STUDY_DECK_SOURCE_TYPE:
+            from app.db.models import Chunk
+
+            meta = document.extra_metadata or {}
+            source_ids = [str(fid) for fid in (meta.get("deck_source_file_ids") or []) if str(fid).strip()]
+            source_docs = [
+                doc for fid in source_ids
+                if (doc := session.get(Document, fid)) is not None and (user.is_admin or doc.owner_id == user.id)
+            ]
+            chunks_by_doc = [
+                (
+                    doc.name,
+                    list(session.scalars(select(Chunk).where(Chunk.file_id == doc.file_id).order_by(Chunk.id))),
+                )
+                for doc in source_docs
+            ]
+            kit = generate_multi_doc_study_kit(document.name, source_docs, chunks_by_doc, gen_settings)
+            updated_meta = dict(meta)
+            updated_meta["study_kit"] = kit
+            updated_meta["study_kit_status"] = "ready"
+            updated_meta.pop("study_kit_error", None)
+            document.extra_metadata = updated_meta
+            session.commit()
+        else:
+            kit = generate_and_save_study_kit(session, document, gen_settings)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from None
     except (OllamaError, GeminiError) as exc:
@@ -430,6 +473,205 @@ def weak_spot_drill(
     )
     session.commit()
     return drill
+
+
+def _deck_payload(deck: Document, *, include_kit: bool = False, session: Session | None = None) -> dict[str, object]:
+    meta = deck.extra_metadata if isinstance(deck.extra_metadata, dict) else {}
+    kit = meta.get("study_kit") if isinstance(meta.get("study_kit"), dict) else None
+    payload: dict[str, object] = {
+        "id": deck.file_id,
+        "title": deck.name,
+        "status": meta.get("study_kit_status") or ("ready" if kit else "missing"),
+        "source_file_ids": list(meta.get("deck_source_file_ids") or []),
+        "source_documents": list(meta.get("deck_source_documents") or []),
+        "chunks": deck.chunk_count,
+        "study_stats": {
+            "mcqs": len(kit.get("mcqs") or []) if kit else 0,
+            "flashcards": len(kit.get("flashcards") or []) if kit else 0,
+            "viva": len(kit.get("viva_questions") or []) if kit else 0,
+        },
+        "progress": meta.get("study_progress") if isinstance(meta.get("study_progress"), dict) else {},
+        "provider": kit.get("provider") if kit else None,
+        "model": kit.get("model") if kit else None,
+        "created_at": deck.created_at.isoformat() if deck.created_at else None,
+    }
+    if include_kit:
+        payload["study_kit"] = kit
+    if session is not None:
+        payload["source_documents"] = [
+            {**source, "deleted": session.get(Document, source.get("id")) is None}
+            for source in payload["source_documents"] if isinstance(source, dict)
+        ]
+    return payload
+
+
+@app.post("/study-decks", status_code=status.HTTP_201_CREATED)
+def create_study_deck(
+    payload: StudyDeckCreateRequest,
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, object]:
+    from app.db.models import Chunk
+
+    title = payload.title.strip()
+    if not title or len(title) > 160:
+        raise HTTPException(status_code=422, detail="Deck title must be between 1 and 160 characters.")
+
+    unique_ids = list(dict.fromkeys(fid.strip() for fid in payload.file_ids if fid and fid.strip()))
+    if not 2 <= len(unique_ids) <= 5:
+        raise HTTPException(status_code=422, detail="Select between 2 and 5 documents to combine into a Subject Study Deck.")
+
+    gen_settings = settings
+    if payload.mode in {"auto", "gemini", "ollama"}:
+        if payload.mode == "gemini" and not settings.gemini_api_key:
+            raise HTTPException(status_code=400, detail="GEMINI_API_KEY is not configured.")
+        gen_settings = dataclasses.replace(settings, llm_provider=payload.mode)
+
+    source_docs: list[Document] = []
+    for fid in unique_ids:
+        doc = session.get(Document, fid)
+        if doc is None or doc.source_type == STUDY_DECK_SOURCE_TYPE or doc.owner_id != user.id:
+            raise HTTPException(status_code=404, detail=f"Document '{fid}' was not found.")
+        if doc.status != FileStatus.INDEXED.value:
+            raise HTTPException(status_code=422, detail=f"Document '{doc.name}' is not finished indexing yet.")
+        source_docs.append(doc)
+
+    chunks_by_doc = [
+        (
+            doc.name,
+            list(session.scalars(select(Chunk).where(Chunk.file_id == doc.file_id).order_by(Chunk.id))),
+        )
+        for doc in source_docs
+    ]
+    try:
+        kit = generate_multi_doc_study_kit(title, source_docs, chunks_by_doc, gen_settings)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    except (OllamaError, GeminiError) as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+
+    deck_id = f"deck-{uuid.uuid4().hex[:24]}"
+    digest = hashlib.sha256((f"{user.id}:{title}:" + ",".join(unique_ids)).encode("utf-8")).hexdigest()
+    deck = Document(
+        file_id=deck_id,
+        owner_id=user.id,
+        root_file_id=deck_id,
+        name=title,
+        source_path=f"study-deck://{deck_id}",
+        source_type=STUDY_DECK_SOURCE_TYPE,
+        size_bytes=sum(doc.size_bytes for doc in source_docs),
+        sha256=digest,
+        status=FileStatus.INDEXED.value,
+        chunk_count=sum(doc.chunk_count for doc in source_docs),
+        extra_metadata={
+            "study_kit": kit,
+            "study_kit_status": "ready",
+            "deck_source_file_ids": [doc.file_id for doc in source_docs],
+            "deck_source_documents": [
+                {"id": doc.file_id, "name": doc.name, "source_type": doc.source_type}
+                for doc in source_docs
+            ],
+            "study_progress": {},
+        },
+    )
+    session.add(deck)
+    record_audit(
+        session,
+        actor_user_id=user.id,
+        action="study_deck.created",
+        resource_type="study_deck",
+        resource_id=deck_id,
+        metadata={"source_count": len(source_docs), "mcqs": len(kit.get("mcqs") or [])},
+    )
+    session.commit()
+    return _deck_payload(deck, include_kit=True)
+
+
+@app.get("/study-decks")
+def list_study_decks(
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+) -> list[dict[str, object]]:
+    stmt = (
+        select(Document)
+        .where(Document.owner_id == user.id, Document.source_type == STUDY_DECK_SOURCE_TYPE)
+        .order_by(Document.created_at.desc())
+    )
+    return [_deck_payload(deck, include_kit=False, session=session) for deck in session.scalars(stmt)]
+
+
+@app.get("/study-decks/{deck_id}")
+def get_study_deck(
+    deck_id: str,
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+) -> dict[str, object]:
+    deck = _owned_document(session, deck_id, user)
+    if deck.source_type != STUDY_DECK_SOURCE_TYPE:
+        raise HTTPException(status_code=404, detail="Study deck not found.")
+    return _deck_payload(deck, include_kit=True, session=session)
+
+
+@app.delete("/study-decks/{deck_id}")
+def delete_study_deck(
+    deck_id: str,
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+) -> dict[str, str]:
+    deck = _owned_document(session, deck_id, user)
+    if deck.source_type != STUDY_DECK_SOURCE_TYPE:
+        raise HTTPException(status_code=404, detail="Study deck not found.")
+    session.delete(deck)
+    record_audit(
+        session,
+        actor_user_id=user.id,
+        action="study_deck.deleted",
+        resource_type="study_deck",
+        resource_id=deck_id,
+    )
+    session.commit()
+    return {"deleted": deck_id}
+
+
+@app.get("/documents/{file_id}/study-kit/export")
+def export_study_kit(
+    file_id: str,
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+    format: Annotated[Literal["md", "csv"], Query()] = "md",
+) -> Response:
+    document = _owned_document(session, file_id, user)
+    meta = document.extra_metadata if isinstance(document.extra_metadata, dict) else {}
+    kit = meta.get("study_kit")
+    if not isinstance(kit, dict) or not kit:
+        raise HTTPException(status_code=409, detail="Study kit has not been generated for this resource yet.")
+
+    if format == "csv":
+        body = "\ufeff" + export_study_kit_anki_csv(document.name, kit)
+        media_type = "text/csv; charset=utf-8"
+    else:
+        body = export_study_kit_markdown(document.name, kit)
+        media_type = "text/markdown; charset=utf-8"
+
+    filename = safe_export_filename(document.name, format)
+    record_audit(
+        session,
+        actor_user_id=user.id,
+        action="study_kit.exported",
+        resource_type=document.source_type or "document",
+        resource_id=document.file_id,
+        metadata={"format": format},
+    )
+    session.commit()
+    return Response(
+        content=body,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "private, no-store",
+        },
+    )
 
 
 @app.delete("/documents/{file_id}")
@@ -965,14 +1207,42 @@ def _ask(conversation_id, payload, user, session, settings, *, generate=llm.gene
             cache_hit = result is not None
 
         if result is None:
+            deck_file_ids: set[str] | None = None
+            effective_source = source_filter
+            if source_filter and source_filter.startswith("deck-"):
+                deck_doc = session.get(Document, source_filter)
+                if deck_doc is None or (not user.is_admin and deck_doc.owner_id != user.id):
+                    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Study deck not found.")
+                deck_meta = deck_doc.extra_metadata if isinstance(deck_doc.extra_metadata, dict) else {}
+                deck_file_ids = {str(fid) for fid in (deck_meta.get("deck_source_file_ids") or []) if str(fid).strip()}
+                effective_source = None
+
             try:
                 index = (
-                    store.open_search(source_filter, owner_id=cache_owner, include_unowned=user.is_admin)
-                    if source_filter is not None
+                    store.open_search(effective_source, owner_id=cache_owner, include_unowned=user.is_admin)
+                    if effective_source is not None
                     else store.open_search(owner_id=cache_owner, include_unowned=user.is_admin)
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from None
+
+            if deck_file_ids is not None:
+                base_index = index
+
+                class _DeckScopedIndex:
+                    def __len__(self) -> int:
+                        return len(base_index)
+
+                    def search(self, query_vec, top_k: int, min_score: float):
+                        hits = base_index.search(query_vec, max(top_k * 4, 20), min_score)
+                        return [h for h in hits if h.record.get("file_id") in deck_file_ids][:top_k]
+
+                    def search_hybrid(self, query_text: str, query_vec, top_k: int, min_score: float):
+                        fn = getattr(base_index, "search_hybrid", None)
+                        hits = fn(query_text, query_vec, max(top_k * 4, 20), min_score) if callable(fn) else base_index.search(query_vec, max(top_k * 4, 20), min_score)
+                        return [h for h in hits if h.record.get("file_id") in deck_file_ids][:top_k]
+
+                index = _DeckScopedIndex()
             answer_kwargs = {"history": history} if history else {}
             if use_cache:
                 result = answer_question(
