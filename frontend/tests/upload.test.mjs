@@ -2,8 +2,16 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { assertResumeFile, fingerprintFile, partSize } from '../src/api/upload.ts';
 import { mockApi } from '../src/api/mock.ts';
+import { buildAnkiCsv, buildStudyKitMarkdown } from '../src/utils/exportUtils.ts';
 
 const storage = new Map();
+test('CSV formulas are neutralized while multiline Unicode is preserved', () => {
+  for (const prefix of ['=', '+', '-', '@']) {
+    const csv = buildAnkiCsv('notes', { flashcards: [{ front: prefix + 'नमस्ते,"x"', back: 'line1\r\nline2', tag: 'concept' }] });
+    assert.ok(csv.includes(`"'${prefix}नमस्ते,""x"""`));
+    assert.ok(csv.includes('"line1\nline2"'));
+  }
+});
 Object.defineProperty(globalThis, 'localStorage', {
   value: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
 });
@@ -47,4 +55,112 @@ test('mock chat emits answer text and retains the conversation', async () => {
   const answer = await mockApi.ask(chat.id, 'What is indexed?', text => deltas.push(text), new AbortController().signal);
   assert.equal(deltas.join(''), answer.answer);
   assert.deepEqual((await mockApi.messages(chat.id)).map(item => item.role), ['user', 'assistant']);
+});
+
+test('mock viva evaluator grades answer and persists score in study progress', async () => {
+  const file = new File(['binary search sorted array log n'], 'viva.txt');
+  const signal = new AbortController().signal;
+  const job = await mockApi.start(file, await fingerprintFile(file, signal));
+  await mockApi.chunk(job, file, signal, () => {});
+  await mockApi.complete(job.id);
+  const res = await mockApi.evaluateViva(job.id, {
+    question: 'Why must input be sorted?',
+    model_answer: 'Binary search discards half the sorted array each step.',
+    user_answer: 'Because binary search discards half of a sorted array.',
+    question_id: 'viva-1',
+  });
+  assert.ok(res.score >= 1 && res.score <= 10);
+  assert.ok(['Strong', 'Partial', 'Needs Work'].includes(res.verdict));
+  assert.equal(res.progress.viva_scores['viva-1'].score, res.score);
+});
+
+test('mock weak-spot drill handles empty state and generates targeted drill when weak items exist', async () => {
+  const file = new File(['paxos quorum consensus safety'], 'consensus.txt');
+  const signal = new AbortController().signal;
+  const job = await mockApi.start(file, await fingerprintFile(file, signal));
+  await mockApi.chunk(job, file, signal, () => {});
+  await mockApi.complete(job.id);
+
+  const emptyDrill = await mockApi.generateWeakSpotDrill(job.id);
+  assert.equal(emptyDrill.has_weak_spots, false);
+  assert.deepEqual(emptyDrill.mcqs, []);
+
+  await mockApi.saveStudyProgress(job.id, {
+    missed_mcqs: ['mcq-1'],
+    needs_review_cards: ['card-2'],
+    viva_scores: { 'viva-1': { score: 4, verdict: 'Needs Work' } },
+  });
+
+  const drill = await mockApi.generateWeakSpotDrill(job.id);
+  assert.equal(drill.has_weak_spots, true);
+  assert.ok(drill.weak_topics.length >= 2);
+  assert.ok(drill.mcqs.length >= 6);
+  assert.ok(drill.flashcards.length >= 1);
+  assert.ok(drill.citations.length >= 1);
+});
+
+test('mock subject study decks combine multiple docs, load study kit, and delete cleanly without removing docs', async () => {
+  const signal = new AbortController().signal;
+  const f1 = new File(['graph traversal bfs dfs'], 'graphs.txt');
+  const f2 = new File(['dynamic programming memoization'], 'dp.txt');
+  const j1 = await mockApi.start(f1, await fingerprintFile(f1, signal));
+  await mockApi.chunk(j1, f1, signal, () => {});
+  await mockApi.complete(j1.id);
+  const j2 = await mockApi.start(f2, await fingerprintFile(f2, signal));
+  await mockApi.chunk(j2, f2, signal, () => {});
+  await mockApi.complete(j2.id);
+
+  await assert.rejects(
+    () => mockApi.createStudyDeck({ title: 'Too Few', file_ids: [j1.id], mode: 'gemini' }),
+    /between 2 and 5/,
+  );
+
+  const deck = await mockApi.createStudyDeck({ title: 'Algorithms Final', file_ids: [j1.id, j2.id], mode: 'gemini' });
+  assert.ok(deck.id.startsWith('deck-'));
+  assert.equal(deck.source_documents.length, 2);
+
+  const kitResp = await mockApi.studyKit(deck.id);
+  assert.equal(kitResp.status, 'ready');
+  assert.ok(kitResp.study_kit.mcqs.length >= 1);
+  assert.ok(kitResp.study_kit.mcqs.some(q => q.citation?.title === 'graphs.txt' || q.citation?.title === 'dp.txt'));
+
+  await mockApi.deleteStudyDeck(deck.id);
+  const decksAfter = await mockApi.listStudyDecks();
+  assert.equal(decksAfter.some(d => d.id === deck.id), false);
+  const jobsAfter = await mockApi.jobs();
+  assert.ok(jobsAfter.some(d => d.id === j1.id) && jobsAfter.some(d => d.id === j2.id));
+});
+
+test('export helpers produce complete Markdown and RFC-4180 escaped Anki CSV', () => {
+  const sampleKit = {
+    summary: {
+      overview: 'Unified overview text.',
+      key_takeaways: ['First point [1]'],
+      highlights: ['Deadlock prevention via ordering'],
+      definitions: [{ term: 'Mutex', definition: 'Mutual exclusion lock', citation: { id: 'c2', file_id: 'f1', title: 'notes.pdf', start: 0, locator_label: 'p. 5' } }],
+    },
+    mcqs: [
+      { id: 'q1', question: 'What is a mutex?', options: ['Lock', 'Queue', 'Tree', 'Hash'], correct_index: 0, explanation: 'Ensures single-thread entry.', difficulty: 'Medium', citation: { id: 'c2', file_id: 'f1', title: 'notes.pdf', start: 0, locator_label: 'p. 5' } },
+    ],
+    flashcards: [
+      { id: 'fc1', front: 'Define "Deadlock", briefly', back: 'Cycle of waiting\nacross threads', tag: 'Concurrency', citation: { ref: 1, id: 'c3', file_id: 'f1', title: 'notes.pdf', start: 0, locator_label: 'p. 7' } },
+    ],
+    viva_questions: [
+      { id: 'v1', question: 'Explain Coffman conditions', model_answer: 'Mutual exclusion, hold & wait, no preemption, circular wait.', difficulty: 'Medium', category: 'Concept', citation: { id: 'c3', file_id: 'f1', title: 'notes.pdf', start: 0, locator_label: 'p. 7' } },
+    ],
+    suggested_questions: [],
+  };
+
+  const md = buildStudyKitMarkdown('OS Review', sampleKit);
+  assert.match(md, /^# OS Review — Study & Interview Prep Guide/m);
+  assert.match(md, /## Concept Summary/);
+  assert.match(md, /## Key Takeaways/);
+  assert.match(md, /### Answer Key & Explanations/);
+  assert.match(md, /## Viva & Interview Questions/);
+
+  const csv = buildAnkiCsv('OS Review', sampleKit);
+  assert.ok(csv.startsWith('\uFEFFFront,Back,Tags\n'));
+  assert.match(csv, /"Define ""Deadlock"", briefly"/);
+  assert.match(csv, /"Cycle of waiting\nacross threads\n\nSource: \[1\] \(notes\.pdf · p\. 7\)"/);
+  assert.match(csv, /,os_review concurrency$/m);
 });
