@@ -13,6 +13,7 @@ import uuid
 from pathlib import Path
 import tempfile
 import shutil
+from collections.abc import Iterator
 from contextlib import closing
 
 from fastapi import Depends, FastAPI, HTTPException, Request, status
@@ -153,6 +154,48 @@ def list_documents(
          "chunks": doc.chunk_count, "error_message": doc.error_message}
         for doc in session.scalars(documents)
     ]
+
+
+_PREVIEW_TYPES = {
+    "pdf": "application/pdf", "mp4": "video/mp4", "webm": "video/webm",
+    "mov": "video/quicktime", "mkv": "video/x-matroska", "mp3": "audio/mpeg", "wav": "audio/wav",
+}
+
+
+@app.get("/documents/{file_id}/preview")
+def preview_document(
+    file_id: str,
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> StreamingResponse:
+    document = session.get(Document, file_id)
+    if document is None or document.owner_id != user.id:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    content_type = _PREVIEW_TYPES.get(document.source_type)
+    if content_type is None:
+        raise HTTPException(status_code=415, detail="This document type has no browser preview.")
+    try:
+        job_id = uuid.UUID((document.extra_metadata or {}).get("preview_upload_job", ""))
+    except (ValueError, TypeError, AttributeError):
+        raise HTTPException(status_code=404, detail="The original file is unavailable for preview.") from None
+    job = session.get(UploadJob, job_id)
+    if job is None or job.owner_id != user.id or job.status != "READY":
+        raise HTTPException(status_code=404, detail="The original file is unavailable for preview.")
+    try:
+        source = create_object_store(settings).open_object(job.object_key)
+    except ObjectStoreError:
+        raise HTTPException(status_code=404, detail="The original file is unavailable for preview.") from None
+
+    def stream() -> Iterator[bytes]:
+        with source:
+            while data := source.read(1024 * 1024):
+                yield data
+
+    return StreamingResponse(stream(), media_type=content_type, headers={
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+    })
 
 
 @app.post("/uploads", status_code=status.HTTP_201_CREATED)

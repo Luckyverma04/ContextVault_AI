@@ -1,15 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { ApiError, createApi, mockMode } from './api/client';
-import type { Conversation, Message, Profile, UploadJob, VaultDocument } from './api/client';
+import type { Conversation, Message, Profile, Source, UploadJob, VaultDocument } from './api/client';
 import { mockApi } from './api/mock';
 import { assertResumeFile, fingerprintFile, partSize } from './api/upload';
 
+import { CitationMessage, CitationPreview } from './components/CitationPreview';
+import { WorkspaceShell } from './components/WorkspaceShell';
+
 const tokenKey = 'contextvault.session';
-const sections = ['vault', 'chat', 'settings'] as const;
+const sections = ['dashboard', 'vault', 'chat', 'history', 'settings'] as const;
 type Section = typeof sections[number];
 function currentSection(): Section {
-  return sections.find(section => `#${section}` === window.location.hash) ?? 'vault';
+  return sections.find(section => `#${section}` === window.location.hash) ?? 'dashboard';
 }
 const message = (error: unknown) => error instanceof Error ? error.message : 'Something went wrong.';
 const size = (bytes: number) => `${(bytes / 1024 / 1024).toFixed(2)} MB`;
@@ -47,6 +50,7 @@ export default function App() {
     try {
       const { access_token } = await createApi().login(String(form.get('email')), String(form.get('password')));
       sessionStorage.setItem(tokenKey, access_token);
+      window.location.hash = 'dashboard';
       setToken(access_token);
     } catch (cause) {
       setError(message(cause));
@@ -90,6 +94,7 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
   const [tab, setTab] = useState(currentSection);
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState('ALL');
+  const [citation, setCitation] = useState<Source | null>(null);
   const [selected, setSelected] = useState<VaultDocument | null>(null);
   const [question, setQuestion] = useState('');
   const [error, setError] = useState('');
@@ -285,18 +290,29 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
   const visibleDocuments = documents.filter(doc => matches(doc.name));
 
   return <div className="min-h-screen">
-    <header className="sticky top-0 z-10 border-b border-white/10 bg-slate-950/70 backdrop-blur-lg">
-      <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-5 py-4">
-        <span className="flex items-center gap-3 font-semibold"><span className="brand-mark" aria-hidden="true">C</span> ContextVault AI</span>
-        <nav className="flex gap-2" aria-label="Dashboard">
-          {sections.map(item =>
-            <button key={item} aria-pressed={tab === item} className="nav-button capitalize" onClick={() => { setTab(item); window.location.hash = item; }}>{item}</button>)}
-        </nav>
-        <span className="text-sm text-slate-300">{profile?.email ?? 'Mock mode'}</span>
-      </div>
-    </header>
-    <main className="mx-auto max-w-6xl space-y-5 px-5 py-8">
+    <WorkspaceShell tab={tab} profile={profile} jobs={jobs}>
       {(error || loadError) && <p role="alert" className="card text-red-300">{error || loadError}</p>}
+      {tab === 'dashboard' && <>
+        <header className="space-y-2"><p className="text-sm text-teal-200">Workspace overview</p><h1 className="text-4xl font-semibold tracking-tight">Dashboard</h1></header>
+        <div className="grid gap-4 sm:grid-cols-3">
+          {([['Indexed documents', documents.filter(doc => doc.status === 'indexed').length, 'vault'],
+             ['In progress', jobs.filter(job => ['PROCESSING','UPLOADING','UPLOADED'].includes(job.status)).length, 'vault'],
+             ['Conversations', conversations.length, 'history']] as const).map(([label,count,to]) =>
+            <a className="card block hover:border-teal-300/40" key={label} href={`#${to}`}>
+              <span className="block text-sm text-slate-300">{label}</span>
+              <strong className="mt-3 block text-3xl">{(to === 'history' ? historyLoading : vaultLoading) ? '…' : count}</strong>
+            </a>)}
+        </div>
+        <section className="card space-y-4"><div className="flex flex-wrap items-center justify-between gap-3"><h2 className="text-xl font-semibold">Recent uploads</h2><a className="primary" href="#vault">Upload files</a></div>
+          {vaultLoading ? <Skeleton /> : !jobs.length ? <p className="empty">Your first upload will appear here as it moves through indexing.</p> :
+            jobs.slice(0,5).map(job => <a className="surface-row flex items-center justify-between gap-3" href="#vault" key={job.id}><span className="truncate">{job.name}</span><Status value={job.status}/></a>)}
+        </section>
+      </>}
+      {tab === 'history' && <section className="card space-y-3"><h1 className="text-2xl font-semibold">Conversation history</h1>
+        <a className="nav-button inline-block" href="#chat" onClick={() => openConversation('')}>New conversation</a>
+        {historyLoading ? <Skeleton/> : !conversations.length && <p className="empty">Your conversations will appear here after your first question.</p>}
+        {conversations.map(item => <button disabled={asking} key={item.id} className="surface-row block w-full text-left" onClick={() => { openConversation(item.id); window.location.hash = 'chat'; }}>{item.title}</button>)}
+      </section>}
       {tab === 'vault' && <>
         <h1 className="text-3xl font-semibold">Your vault</h1>
         <input ref={picker} type="file" hidden onChange={event => {
@@ -371,10 +387,7 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
         <div aria-live="polite" className="space-y-3">
           {messages.map(item => <article key={item.id} className="surface-row">
             <p className="text-sm font-semibold capitalize text-violet-200">{item.role}</p>
-            <p className="mt-1 whitespace-pre-wrap break-words">{item.content}</p>
-            {item.citations.length > 0 && <ul className="mt-2 space-y-1 text-sm text-slate-300">
-              {item.citations.map(source => <li key={source.ref}>[{source.ref}] {source.title}</li>)}
-            </ul>}
+            <CitationMessage content={item.content} sources={item.citations} open={setCitation} />
           </article>)}
           {asking && <p className="surface-row whitespace-pre-wrap break-words">{pendingQuestion}</p>}
           {asking && <div className="surface-row whitespace-pre-wrap break-words" aria-live="off">{draft || 'Searching your vaultâ€¦'}</div>}
@@ -391,7 +404,8 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
         <p className="text-sm text-slate-300">{mockMode ? 'Set VITE_USE_MOCK_API=false and restart Vite to use the backend.' : 'Connected to the ContextVault API.'}</p>
         {profile && <button className="nav-button" onClick={() => signOut()}>Sign out</button>}
       </section>}
-    </main>
+    </WorkspaceShell>
+    {citation && <CitationPreview source={citation} token={mockMode ? '' : token} close={() => setCitation(null)} />}
     {selected && <DocumentDetails document={selected} close={() => setSelected(null)} />}
   </div>;
 }

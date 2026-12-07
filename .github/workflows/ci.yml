@@ -55,3 +55,25 @@ jobs:
           cache-dependency-path: backend/requirements*.txt
       - run: pip install -r requirements-dev.txt
       - run: python -m pytest -q -rs
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Build and check dashboard
+        working-directory: frontend
+        env:
+          VITE_USE_MOCK_API: "false"
+          VITE_API_BASE_URL: /api
+        run: |
+          npm ci
+          npm run lint
+          npm test
+          npm run build
+      - name: Verify citation navigation in Chromium against PostgreSQL
+        env:
+          RUN_CITATION_BROWSER: "1"
+          CHROME_BIN: /usr/bin/google-chrome
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg
+          pip install playwright
+          python -m pytest tests/test_citation_browser.py -q
