@@ -52,7 +52,7 @@ def test_upload_uses_server_checkpoint_and_duplicate_completion_is_safe(tmp_path
     session = SimpleNamespace(add=jobs.append, commit=lambda: None)
     scheduled = []
     monkeypatch.setattr(main, "_visible_upload", lambda *_args, **_kwargs: jobs[0])
-    monkeypatch.setattr(main, "enqueue_upload", lambda job_id, _: scheduled.append(job_id))
+    monkeypatch.setattr(main, "enqueue_upload", lambda job_id, _, **_kwargs: scheduled.append(job_id))
     config = Settings(object_storage_path=tmp_path, object_storage_backend="local")
 
     def add(job):
@@ -77,6 +77,7 @@ def test_upload_uses_server_checkpoint_and_duplicate_completion_is_safe(tmp_path
     assert main.complete_upload(job.id, owner, session, config)["status"] == "UPLOADED"
     assert (tmp_path / job.object_key).read_bytes() == b"abcdef"
     assert scheduled == [job.id]
+    assert job.engine_mode == "auto"
     assert len(job.multipart_upload_id) == 64
 
 

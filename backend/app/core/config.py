@@ -50,6 +50,17 @@ class Settings:
     llm_model: str = "llama3.2"
     request_timeout: float = 120.0
     embed_batch_size: int = 32
+    embed_concurrency: int = 4
+
+    # Gemini (optional). With a key, generation uses Gemini and falls back to Ollama on failure.
+    gemini_api_key: Optional[str] = field(default=None, repr=False)
+    gemini_model: str = "gemini-3.8-flash"
+    gemini_embed_model: str = "gemini-embedding-001"
+    gemini_embed_dim: int = 1024  # must match the PostgreSQL vector(1024) column
+    llm_provider: str = "auto"    # auto | gemini | ollama  (text generation)
+    embed_provider: str = "ollama"  # ollama | gemini (fixed per index; never falls back per request)
+    llm_temperature: float = 0.15
+    llm_max_output_tokens: int = 2048
 
     # Whisper (language=None means auto-detect; task is "transcribe" or "translate")
     whisper_model: str = "medium"
@@ -61,8 +72,8 @@ class Settings:
     chunk_overlap_seconds: float = 10.0
 
     # Retrieval
-    top_k: int = 5
-    min_score: float = 0.35
+    top_k: int = 6
+    min_score: float = 0.30
 
     # Semantic answer cache. A cache hit is valid only while the owner's knowledge
     # fingerprint is unchanged.
@@ -70,9 +81,9 @@ class Settings:
     semantic_cache_threshold: float = 0.96
     semantic_cache_ttl_seconds: int = 86400
 
-    # Text chunking for documents (PDF / DOCX / TXT); sizes are in characters
-    chunk_target_chars: int = 1200
-    chunk_overlap_chars: int = 150
+    # Text chunking for documents (PDF / DOCX / TXT); sizes are in characters (~500-600 tokens)
+    chunk_target_chars: int = 2000
+    chunk_overlap_chars: int = 250
 
     # Ingestion safety limits (per root file; see app/ingestion/safety.py)
     max_nesting_depth: int = 3
@@ -143,12 +154,35 @@ def get_settings() -> Settings:
     database_url = os.getenv("DATABASE_URL", "").strip() or None
     if storage_backend == "postgres" and not database_url:
         raise ValueError("STORAGE_BACKEND=postgres requires DATABASE_URL to be set (see docs/DATABASE_SETUP.md).")
+    gemini_api_key = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip() or None
+    llm_provider = _env("LLM_PROVIDER", Settings.llm_provider).strip().lower()
+    if llm_provider not in ("auto", "gemini", "ollama"):
+        raise ValueError(f"LLM_PROVIDER must be auto, gemini or ollama; got {llm_provider!r}.")
+    embed_provider = _env("EMBED_PROVIDER", Settings.embed_provider).strip().lower()
+    if embed_provider not in ("auto", "gemini", "ollama"):
+        raise ValueError(f"EMBED_PROVIDER must be auto, gemini or ollama; got {embed_provider!r}.")
+    if embed_provider == "auto":
+        embed_provider = "gemini" if gemini_api_key else "ollama"
+    if "gemini" in (llm_provider, embed_provider) and not gemini_api_key:
+        raise ValueError("LLM_PROVIDER/EMBED_PROVIDER=gemini requires GEMINI_API_KEY to be set.")
+    gemini_embed_model = _env("GEMINI_EMBED_MODEL", Settings.gemini_embed_model)
+    # The stored embedding model name guards against mixing vector spaces in one index.
+    embed_model = gemini_embed_model if embed_provider == "gemini" else _env("EMBED_MODEL", Settings.embed_model)
     return Settings(
+        gemini_api_key=gemini_api_key,
+        gemini_model=_env("GEMINI_MODEL", Settings.gemini_model),
+        gemini_embed_model=gemini_embed_model,
+        gemini_embed_dim=int(_env("GEMINI_EMBED_DIM", str(Settings.gemini_embed_dim))),
+        llm_provider=llm_provider,
+        embed_provider=embed_provider,
+        llm_temperature=float(_env("LLM_TEMPERATURE", str(Settings.llm_temperature))),
+        llm_max_output_tokens=int(_env("LLM_MAX_OUTPUT_TOKENS", str(Settings.llm_max_output_tokens))),
         ollama_url=_env("OLLAMA_URL", Settings.ollama_url).rstrip("/"),
-        embed_model=_env("EMBED_MODEL", Settings.embed_model),
+        embed_model=embed_model,
         llm_model=_env("LLM_MODEL", Settings.llm_model),
         request_timeout=float(_env("REQUEST_TIMEOUT", str(Settings.request_timeout))),
         embed_batch_size=int(_env("EMBED_BATCH_SIZE", str(Settings.embed_batch_size))),
+        embed_concurrency=max(1, int(_env("EMBED_CONCURRENCY", str(Settings.embed_concurrency)))),
         whisper_model=_env("WHISPER_MODEL", Settings.whisper_model),
         whisper_language=language,
         whisper_task=_env("WHISPER_TASK", Settings.whisper_task),

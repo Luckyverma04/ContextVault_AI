@@ -26,7 +26,9 @@ def _load_model(name: str):
 
 def transcribe_audio(audio_path: Path, settings: Settings) -> Transcript:
     model = _load_model(settings.whisper_model)
-    options = {"fp16": False, "task": settings.whisper_task}
+    device = getattr(model, "device", None)
+    use_fp16 = getattr(device, "type", "") == "cuda"
+    options = {"fp16": use_fp16, "task": settings.whisper_task}
     if settings.whisper_language:
         options["language"] = settings.whisper_language
     result = model.transcribe(str(audio_path), **options)

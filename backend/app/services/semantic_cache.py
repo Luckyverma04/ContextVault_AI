@@ -36,8 +36,13 @@ def knowledge_fingerprint(session: Session, owner_id: uuid.UUID, settings: Setti
     """), {"owner_id": owner_id}).one()
     # The Ollama URL is deliberately not part of this: the same models behind a different host
     # (localhost vs a Docker service name) give the same answers.
+    active_llm = (
+        f"gemini:{settings.gemini_model}"
+        if (settings.llm_provider != "ollama" and bool(settings.gemini_api_key))
+        else f"ollama:{settings.llm_model}"
+    )
     payload = json.dumps([
-        "answer-v2", settings.embed_model, settings.llm_model,
+        "answer-v3", settings.embed_model, active_llm,
         settings.top_k, settings.min_score, *digests,
     ])
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
