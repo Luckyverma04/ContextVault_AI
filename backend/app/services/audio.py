@@ -17,7 +17,8 @@ class AudioExtractionError(RuntimeError):
 def extract_audio(src: Path, dst: Path, ffmpeg_bin: str = "ffmpeg") -> Path:
     """Convert `src` to a 16 kHz mono MP3 at `dst` (the format Whisper works best with)."""
     dst.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [ffmpeg_bin, "-y", "-i", str(src), "-vn", "-ac", "1", "-ar", "16000", str(dst)]
+    cmd = [ffmpeg_bin, "-y", "-i", str(src), "-hide_banner", "-loglevel", "error",
+           "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000", str(dst)]
     try:
         result = subprocess.run(cmd, capture_output=True)
     except FileNotFoundError as exc:
@@ -25,8 +26,8 @@ def extract_audio(src: Path, dst: Path, ffmpeg_bin: str = "ffmpeg") -> Path:
             "ffmpeg was not found. Install FFmpeg and make sure it is on your PATH."
         ) from exc
     if result.returncode != 0:
-        tail = result.stderr.decode(errors="replace")[-300:]
-        raise AudioExtractionError(f"ffmpeg failed for {src.name}: {tail}")
+        detail = result.stderr.decode(errors="replace").replace(str(src), src.name).replace(str(dst), dst.name)
+        raise AudioExtractionError(f"ffmpeg failed for {src.name}: {detail[:450]}")
     return dst
 
 

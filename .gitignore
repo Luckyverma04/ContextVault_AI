@@ -78,6 +78,11 @@ backend/test_data/
 *.bak
 ```
 
+<<<<<<< HEAD
+uploads/
+node_modules/
+frontend/dist/
+=======
 # Frontend: dependencies, build output, caches
 node_modules/
 frontend/dist/
@@ -96,3 +101,4 @@ npm-debug.log*
 uploads/
 .DS_Store
 Thumbs.db
+>>>>>>> main

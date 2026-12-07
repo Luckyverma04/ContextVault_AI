@@ -1,0 +1,36 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+@layer base {
+  :root { color-scheme: dark; }
+  body {
+    color: #eef0fb;
+    background: radial-gradient(ellipse at 10% 0%, #38245b70, transparent 50%),
+      radial-gradient(ellipse at 95% 30%, #16475b65, transparent 48%), #090d1a;
+    background-attachment: fixed;
+    font-family: Inter, ui-sans-serif, system-ui, sans-serif;
+  }
+  button:focus-visible, input:focus-visible, select:focus-visible {
+    @apply outline outline-2 outline-offset-2 outline-violet-300;
+  }
+}
+
+@layer components {
+  .card { @apply min-w-0 rounded-2xl border border-white/10 bg-white/5 p-5 shadow-xl shadow-black/20 backdrop-blur-md; }
+  .field { @apply rounded-xl border border-white/15 bg-slate-950/60 px-3 py-2 text-white placeholder:text-slate-400; }
+  .primary { @apply rounded-xl bg-violet-500 px-4 py-2.5 font-semibold text-slate-950 transition-colors hover:bg-violet-300 disabled:cursor-not-allowed disabled:opacity-50; background-color: #ae9bff; }
+  .primary:hover { background-color: #cbbdff; }
+  .nav-button { @apply rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm text-slate-100 transition-colors hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-50 aria-pressed:border-violet-300/40 aria-pressed:bg-violet-500/25 aria-pressed:text-violet-100; }
+  .brand-mark { @apply grid h-9 w-9 shrink-0 place-items-center rounded-xl border border-violet-200/30 bg-violet-400/20 font-bold text-violet-100; }
+  .dropzone { @apply rounded-2xl border border-dashed border-violet-300/40 bg-violet-500/10 px-5 shadow-xl shadow-black/10 backdrop-blur-md transition-colors hover:border-violet-300 hover:bg-violet-500/20 disabled:cursor-wait disabled:opacity-60; }
+  .surface-row { @apply rounded-xl border border-white/10 bg-white/5 p-3.5; }
+  .empty { @apply rounded-xl border border-dashed border-white/15 p-4 text-sm text-slate-300; }
+  .skeleton { @apply h-12 rounded-xl border border-white/10 bg-white/10 motion-safe:animate-pulse; }
+  .status-badge { @apply inline-flex rounded-full border border-white/15 bg-white/5 px-2.5 py-1 text-xs font-medium text-slate-200; }
+  .status-badge[data-status='READY'], .status-badge[data-status='INDEXED'] { @apply border-emerald-300/25 bg-emerald-400/10 text-emerald-200; }
+  .status-badge[data-status='PROCESSING'], .status-badge[data-status='UPLOADED'] { @apply border-violet-300/25 bg-violet-400/10 text-violet-200; }
+  .status-badge[data-status='FAILED'] { @apply border-rose-300/25 bg-rose-400/10 text-rose-200; }
+  .transfer-progress { @apply my-2 h-2 w-full overflow-hidden rounded-full accent-violet-400; }
+  .modal { @apply w-[min(92vw,30rem)] bg-slate-900/85 text-white backdrop-blur-lg; }
+  .modal::backdrop { @apply bg-slate-950/70 backdrop-blur-sm; }
+}

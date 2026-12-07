@@ -7,6 +7,7 @@ configured. Credentials are read only from Settings and are never logged.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 from pathlib import Path
 from typing import BinaryIO, Protocol
 
@@ -39,7 +40,8 @@ class LocalObjectStore:
         self.root.mkdir(parents=True, exist_ok=True)
 
     def start_multipart(self, object_key: str, content_type: str | None = None) -> MultipartUpload:
-        upload_id = object_key.replace("/", "_")
+        # A full object key can exceed the filesystem's per-component limit.
+        upload_id = hashlib.sha256(object_key.encode("utf-8")).hexdigest()
         staging = self.root / ".multipart" / upload_id
         staging.mkdir(parents=True, exist_ok=True)
         return MultipartUpload(upload_id, object_key)
