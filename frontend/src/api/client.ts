@@ -71,6 +71,8 @@ export type AiConfig = {
   min_score: number;
   auto_failover?: boolean;
   allow_video_default?: boolean;
+  vault_persisted?: boolean;
+  vault_status_label?: string;
 };
 export type RouterTierStatus = {
   tier: string;
@@ -96,6 +98,8 @@ export type AdminAiConfig = {
   daily_limit?: number;
   auto_failover?: boolean;
   allow_video_default?: boolean;
+  vault_persisted?: boolean;
+  vault_status_label?: string;
   provider_slots?: ProviderSlotConfig[];
   router_status?: RouterStatus;
   connection_test?: { ok: boolean; message: string } | null;
@@ -115,7 +119,17 @@ export type AudioInterviewStartResponse = {
   focus_tag: string;
   expected_points: string[];
   interviewer_note: string;
+  connection_rationale?: string;
   tech_tags: string[];
+  citation?: Source | null;
+};
+
+export type AudioInterviewPrefetchResponse = {
+  question: string;
+  focus_tag: string;
+  expected_points: string[];
+  interviewer_note: string;
+  connection_rationale: string;
   citation?: Source | null;
 };
 
@@ -126,6 +140,7 @@ export type AudioInterviewTurnResponse = {
   missed_points: string[];
   improved_answer: string;
   citations: Source[];
+  connection_rationale?: string;
   next_question: string;
   next_focus_tag: string;
   next_expected_points: string[];
@@ -506,9 +521,11 @@ export function createApi(token = '') {
     exportStudyKit: async (id: string, format: 'md' | 'csv') =>
       (await fetchResponse(`/documents/${encodeURIComponent(id)}/study-kit/export?format=${format}`)).blob(),
     techProfile: (id: string) => request<DocumentTechProfile>(`/documents/${encodeURIComponent(id)}/tech-profile`),
-    startAudioInterview: (id: string, payload: { tech_tags?: string[]; role_focus?: string; difficulty?: 'Easy' | 'Medium' | 'Hard'; language?: StudyLanguage; mode?: AiMode; approved_fallback?: boolean; target_slot_id?: string }) =>
+    startAudioInterview: (id: string, payload: { tech_tags?: string[]; role_focus?: string; jd_text?: string; difficulty?: 'Easy' | 'Medium' | 'Hard'; language?: StudyLanguage; mode?: AiMode; approved_fallback?: boolean; target_slot_id?: string }) =>
       post<AudioInterviewStartResponse>(`/documents/${encodeURIComponent(id)}/interview/audio/start`, payload),
-    audioInterviewTurn: (id: string, payload: { question: string; expected_points?: string[]; user_answer: string; tech_tags?: string[]; history?: Array<{ question: string; answer: string }>; difficulty?: 'Easy' | 'Medium' | 'Hard'; language?: StudyLanguage; mode?: AiMode; approved_fallback?: boolean; target_slot_id?: string }) =>
+    prefetchAudioInterview: (id: string, payload: { current_question: string; last_user_answer?: string; last_verdict?: string; tech_tags?: string[]; jd_text?: string; history?: Array<{ question: string; answer: string }>; difficulty?: 'Easy' | 'Medium' | 'Hard'; language?: StudyLanguage; mode?: AiMode; approved_fallback?: boolean; target_slot_id?: string }) =>
+      post<AudioInterviewPrefetchResponse>(`/documents/${encodeURIComponent(id)}/interview/audio/prefetch`, payload),
+    audioInterviewTurn: (id: string, payload: { question: string; expected_points?: string[]; user_answer: string; tech_tags?: string[]; jd_text?: string; history?: Array<{ question: string; answer: string }>; difficulty?: 'Easy' | 'Medium' | 'Hard'; language?: StudyLanguage; eval_only?: boolean; mode?: AiMode; approved_fallback?: boolean; target_slot_id?: string }) =>
       post<AudioInterviewTurnResponse>(`/documents/${encodeURIComponent(id)}/interview/audio/turn`, payload),
     transcribeAudio: async (blob: Blob, filename = 'answer.webm', language?: StudyLanguage) => {
       const form = new FormData();

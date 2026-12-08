@@ -18,7 +18,7 @@ import uuid
 
 from sqlalchemy import select
 
-from app.core.config import Settings
+from app.core.config import Settings, sync_runtime_settings_from_db
 from app.db.models import Document, UploadJob
 from app.db.session import get_engine, get_session_factory
 from app.ingestion import pipeline as ingest_pipeline
@@ -97,6 +97,7 @@ def process_upload_job(job_id: uuid.UUID, settings: Settings, engine_mode: str |
     temp_dir: str | None = None
     try:
         with factory() as session:
+            sync_runtime_settings_from_db(session)
             job = session.get(UploadJob, job_id)
             if job is None:
                 return

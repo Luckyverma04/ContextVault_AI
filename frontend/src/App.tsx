@@ -995,6 +995,7 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
           onEvaluateViva={evaluateVivaItem}
           onLoadTechProfile={handleLoadTechProfile}
           onStartAudioInterview={(docId, payload) => api.startAudioInterview(docId, { ...payload, language: studyLanguage, mode: aiMode })}
+          onPrefetchAudioInterview={(docId, payload) => api.prefetchAudioInterview(docId, { ...payload, language: studyLanguage, mode: aiMode })}
           onAudioInterviewTurn={(docId, payload) => api.audioInterviewTurn(docId, { ...payload, language: studyLanguage, mode: aiMode })}
           onTranscribeAudio={blob => api.transcribeAudio(blob, 'answer.webm', studyLanguage)}
           onGenerateJdQuestions={(docId, payload) => api.generateJdQuestions(docId, { ...payload, language: studyLanguage, mode: aiMode })}
@@ -1365,7 +1366,9 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
           <div className="card-hover space-y-1">
             <span className="text-xs font-medium uppercase tracking-wider text-teal-200">Turbo Cloud Engine</span>
             <p className="text-xl font-semibold">{aiConfig.cloud_engine_label}</p>
-            <p className="text-xs text-slate-300">Status: {aiConfig.cloud_configured ? 'Ready (temp 0.15 · Auto-Retry)' : 'Not configured'}</p>
+            <p className="text-xs text-slate-300">
+              Status: {aiConfig.cloud_configured ? (aiConfig.vault_status_label ?? 'Persisted in Vault • Survives Restarts') : 'Not configured'}
+            </p>
           </div>
           <div className="card-hover space-y-1">
             <span className="text-xs font-medium uppercase tracking-wider text-amber-200">Local Vault Engine</span>

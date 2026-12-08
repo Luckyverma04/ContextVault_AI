@@ -1,5 +1,5 @@
 import type {
-  AdminAiConfig, AiConfig, AnalyticsSummary, AskInsideResponse, AudioInterviewStartResponse, AudioInterviewTurnResponse, Conversation, DocumentShareEntry, DocumentSharesResponse, DocumentTechProfile, JdQuestionsResponse, Message, NotificationsFeed, ProviderSlotConfig, StudyDeck, StudyDeckCreateRequest, StudyKit, StudyKitResponse, StudyLanguage, StudyProgress, UploadJob, VivaEvaluateRequest, VivaEvaluation, WeakSpotDrillResponse,
+  AdminAiConfig, AiConfig, AnalyticsSummary, AskInsideResponse, AudioInterviewPrefetchResponse, AudioInterviewStartResponse, AudioInterviewTurnResponse, Conversation, DocumentShareEntry, DocumentSharesResponse, DocumentTechProfile, JdQuestionsResponse, Message, NotificationsFeed, ProviderSlotConfig, StudyDeck, StudyDeckCreateRequest, StudyKit, StudyKitResponse, StudyLanguage, StudyProgress, UploadJob, VivaEvaluateRequest, VivaEvaluation, WeakSpotDrillResponse,
 } from './client';
 import { buildAnkiCsv, buildStudyKitMarkdown } from '../utils/exportUtils.ts';
 
@@ -208,6 +208,8 @@ export const mockApi = {
       min_score: 0.3,
       auto_failover: Boolean(s.autoFailover ?? false),
       allow_video_default: Boolean(s.allowVideoDefault ?? false),
+      vault_persisted: configured,
+      vault_status_label: configured ? 'Persisted in Vault • Survives Restarts' : 'Not Configured',
     };
   },
   adminAiConfig: async (): Promise<AdminAiConfig> => {
@@ -232,6 +234,8 @@ export const mockApi = {
     const anyCloud = Boolean(raw) || slots.some(sl => sl.id !== 'local_vault' && sl.enabled && sl.keys.some(k => k.enabled));
     return {
       cloud_configured: anyCloud,
+      vault_persisted: anyCloud,
+      vault_status_label: anyCloud ? 'Persisted in Vault • Survives Restarts' : 'Not Persisted Yet',
       masked_key: raw ? `Configured ••••${last4}` : 'Not Configured',
       key_last4: last4,
       active_engine: anyCloud ? 'cloud' : 'local',
@@ -703,7 +707,7 @@ export const mockApi = {
       highlights: ['Built multi-provider RAG workspace with chunked resume indexing', 'Designed PostgreSQL pgvector hybrid retrieval pipeline'],
     };
   },
-  startAudioInterview: async (id: string, payload: { tech_tags?: string[]; language?: StudyLanguage }): Promise<AudioInterviewStartResponse> => {
+  startAudioInterview: async (id: string, payload: { tech_tags?: string[]; jd_text?: string; language?: StudyLanguage }): Promise<AudioInterviewStartResponse> => {
     const tags = payload.tech_tags?.length ? payload.tech_tags : ['Python', 'FastAPI'];
     const langPrefix = payload.language === 'hinglish' ? '[Hinglish] ' : payload.language === 'hindi' ? '[Hindi] ' : '';
     return {
@@ -711,12 +715,30 @@ export const mockApi = {
       focus_tag: tags[0],
       expected_points: ['Architecture rationale', 'Latency & concurrency choices', 'Error handling & observability'],
       interviewer_note: 'Explain the concrete problem you solved, why you picked that stack, and any bottleneck you fixed.',
+      connection_rationale: payload.jd_text?.trim() ? 'Opening probe anchored to your resume, selected stack, and JD criteria.' : 'Opening probe anchored to your resume & stack.',
       tech_tags: tags,
       citation: { ref: 1, title: load().jobs.find(j => j.id === id)?.name ?? 'Document', file_id: id, score: 0.92, source_type: 'pdf', locator_label: 'p. 1' },
     };
   },
+  prefetchAudioInterview: async (id: string, payload: { current_question: string; last_user_answer?: string; last_verdict?: string; tech_tags?: string[]; language?: StudyLanguage }): Promise<AudioInterviewPrefetchResponse> => {
+    const tags = payload.tech_tags?.length ? payload.tech_tags : ['Python', 'FastAPI'];
+    const nextTag = tags[1] ?? tags[0];
+    const langPrefix = payload.language === 'hinglish' ? '[Hinglish] ' : payload.language === 'hindi' ? '[Hindi] ' : '';
+    const snippet = (payload.last_user_answer || '').trim().slice(0, 48);
+    const rationale = snippet
+      ? `Building on "${snippet}..." (${payload.last_verdict || 'Follow-up'})`
+      : `Connected deeper ${nextTag} follow-up`;
+    return {
+      question: `${langPrefix}Building on that ${nextTag} point, how would you isolate cascading timeouts or lock contention under peak load?`,
+      focus_tag: nextTag,
+      expected_points: ['Backpressure & bounded pools', 'Circuit-breaker / cooldowns', 'Metrics & alerts'],
+      interviewer_note: 'Focus on concrete numbers, isolation boundaries, and graceful degradation.',
+      connection_rationale: rationale,
+      citation: { ref: 1, title: load().jobs.find(j => j.id === id)?.name ?? 'Document', file_id: id, score: 0.9, source_type: 'pdf', locator_label: 'p. 1' },
+    };
+  },
   audioInterviewTurn: async (id: string, payload: { question: string; user_answer: string; tech_tags?: string[]; language?: StudyLanguage }): Promise<AudioInterviewTurnResponse> => {
-    await new Promise(resolve => setTimeout(resolve, 300));
+    await new Promise(resolve => setTimeout(resolve, 250));
     const words = payload.user_answer.trim().split(/\s+/).length;
     const score = words >= 18 ? 8 : words >= 8 ? 6 : 3;
     const verdict = score >= 8 ? 'Strong' : score >= 5 ? 'Partial' : 'Needs Work';
@@ -729,6 +751,7 @@ export const mockApi = {
       missed_points: score < 8 ? ['Add concrete latency numbers or failure-recovery edge cases.'] : [],
       improved_answer: `${langPrefix}A strong response connects your ${nextTag} design choices directly to measurable outcomes [1].`,
       citations: [{ ref: 1, title: load().jobs.find(j => j.id === id)?.name ?? 'Document', file_id: id, score: 0.9, source_type: 'pdf', locator_label: 'p. 1' }],
+      connection_rationale: score >= 8 ? 'Escalating to production failure modes after a strong explanation.' : 'Reinforcing failure isolation and concrete trade-offs.',
       next_question: `${langPrefix}Following up on ${nextTag}: what happens when upstream traffic spikes 10x or a dependency times out?`,
       next_focus_tag: nextTag,
       next_expected_points: ['Backpressure / timeouts', 'Graceful degradation or queuing', 'Metrics & alerts'],

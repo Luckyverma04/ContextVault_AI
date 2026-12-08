@@ -28,7 +28,7 @@ from sqlalchemy import func, select
 from app.api.auth import build_auth_service, get_current_user, get_db_session, require_admin
 from app.auth.security import AuthenticationError
 from app.core.config import (
-    PROVIDER_SLOTS, Settings, get_db_setting, get_settings, load_provider_vault,
+    PROVIDER_SLOTS, Settings, get_db_setting, get_settings, is_vault_persisted, load_provider_vault,
     masked_api_key, persist_cloud_api_key, save_provider_vault, set_db_setting,
     sync_runtime_settings_from_db,
 )
@@ -227,6 +227,21 @@ class VivaEvaluateRequest(BaseModel):
 class AudioInterviewStartRequest(BaseModel):
     tech_tags: list[str] = Field(default_factory=list)
     role_focus: str | None = None
+    jd_text: str | None = None
+    difficulty: Literal["Easy", "Medium", "Hard"] = "Medium"
+    language: str | None = None
+    mode: EngineMode | None = None
+    approved_fallback: bool = False
+    target_slot_id: str | None = None
+
+
+class AudioInterviewPrefetchRequest(BaseModel):
+    current_question: str
+    last_user_answer: str = ""
+    last_verdict: str = ""
+    tech_tags: list[str] = Field(default_factory=list)
+    jd_text: str | None = None
+    history: list[dict[str, str]] = Field(default_factory=list)
     difficulty: Literal["Easy", "Medium", "Hard"] = "Medium"
     language: str | None = None
     mode: EngineMode | None = None
@@ -239,9 +254,11 @@ class AudioInterviewTurnRequest(BaseModel):
     expected_points: list[str] = Field(default_factory=list)
     user_answer: str
     tech_tags: list[str] = Field(default_factory=list)
+    jd_text: str | None = None
     history: list[dict[str, str]] = Field(default_factory=list)
     difficulty: Literal["Easy", "Medium", "Hard"] = "Medium"
     language: str | None = None
+    eval_only: bool = False
     mode: EngineMode | None = None
     approved_fallback: bool = False
     target_slot_id: str | None = None
@@ -269,6 +286,8 @@ class AskInsideQuestionRequest(BaseModel):
 
 
 def _has_any_cloud_key(settings: Settings, session: Session | None = None) -> bool:
+    if session is not None and hasattr(session, "get"):
+        sync_runtime_settings_from_db(session)
     if settings.gemini_api_key:
         return True
     vault = load_provider_vault(session, settings)
@@ -300,15 +319,27 @@ def _llm_policy(
 
 
 def _resolve_gen_settings(settings: Settings, mode: str | None, session: Session | None = None) -> Settings:
+    if session is not None and hasattr(session, "get"):
+        sync_runtime_settings_from_db(session)
+    effective_settings = settings
+    if not effective_settings.gemini_api_key:
+        vault = load_provider_vault(session, settings)
+        primary_keys = ((vault.get("providers") or {}).get("cloud_primary") or {}).get("keys") or []
+        db_key = next(
+            (str(k.get("api_key") or "").strip() for k in primary_keys if k.get("enabled", True) and k.get("api_key")),
+            None,
+        )
+        if db_key:
+            effective_settings = dataclasses.replace(effective_settings, gemini_api_key=db_key)
     normalized = llm.normalize_mode_alias(mode)
     if normalized in {"auto", "gemini", "ollama"}:
-        if normalized == "gemini" and not _has_any_cloud_key(settings, session):
+        if normalized == "gemini" and not _has_any_cloud_key(effective_settings, session):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Cloud AI Engine is not configured. Ask an administrator to add a Cloud AI API key.",
             )
-        return dataclasses.replace(settings, llm_provider=normalized)
-    return settings
+        return dataclasses.replace(effective_settings, llm_provider=normalized)
+    return effective_settings
 
 
 def _open_store(settings: Settings, owner_id: uuid.UUID | None = None) -> PostgresStore:
@@ -1296,7 +1327,7 @@ def complete_upload(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Upload is incomplete.")
     _enforce_daily_quota(session, user, settings)
     resolved_mode = llm.normalize_mode_alias(mode) or "auto"
-    if resolved_mode == "gemini" and not settings.gemini_api_key:
+    if resolved_mode == "gemini" and not _has_any_cloud_key(settings, session):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Cloud AI Engine is not configured. Ask an administrator to add a Cloud AI API key.",
@@ -1532,13 +1563,22 @@ def _provider_slots_public_view(vault: dict) -> list[dict[str, object]]:
 
 
 def _admin_ai_config_payload(settings: Settings, session: Session | None = None) -> dict[str, object]:
+    if session is not None and hasattr(session, "get"):
+        sync_runtime_settings_from_db(session)
     vault = load_provider_vault(session, settings)
     cloud_configured = _has_any_cloud_key(settings, session)
-    masked_key, key_last4 = masked_api_key(settings.gemini_api_key)
+    primary_key = settings.gemini_api_key or next(
+        (str(k.get("api_key") or "").strip() for k in ((vault.get("providers") or {}).get("cloud_primary") or {}).get("keys") or [] if k.get("enabled", True) and k.get("api_key")),
+        None,
+    )
+    masked_key, key_last4 = masked_api_key(primary_key)
     active_engine = "cloud" if (cloud_configured and settings.llm_provider != "ollama") else "local"
     limit = _effective_daily_limit(session, settings) if session is not None else settings.daily_limit
+    persisted = is_vault_persisted(session) or bool(primary_key)
     return {
         "cloud_configured": cloud_configured,
+        "vault_persisted": persisted,
+        "vault_status_label": "Persisted in Vault • Survives Restarts" if persisted else "Not Persisted Yet",
         "masked_key": masked_key,
         "key_last4": key_last4,
         "active_engine": active_engine,
@@ -1824,12 +1864,32 @@ def test_admin_ai_config(
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=llm.sanitize_error_message(exc)) from None
 
 
+@app.get("/health")
+@app.get("/api/health", include_in_schema=False)
+def health_check(
+    session: Annotated[Session, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, object]:
+    if hasattr(session, "get"):
+        sync_runtime_settings_from_db(session)
+    cloud_ready = _has_any_cloud_key(settings, session)
+    persisted = is_vault_persisted(session) or bool(settings.gemini_api_key)
+    return {
+        "ok": True,
+        "cloud_configured": cloud_ready,
+        "vault_persisted": persisted,
+        "vault_status_label": "Persisted in Vault • Survives Restarts" if persisted else "Not Configured",
+    }
+
+
 @app.get("/system/ai-config")
 def get_ai_config(
     _user: Annotated[User, Depends(get_current_user)],
     session: Annotated[Session, Depends(get_db_session)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> dict[str, object]:
+    if hasattr(session, "get"):
+        sync_runtime_settings_from_db(session)
     vault = load_provider_vault(session, settings)
     cloud_ready = _has_any_cloud_key(settings, session)
     uses_cloud_llm = cloud_ready and settings.llm_provider != "ollama"
@@ -1840,10 +1900,13 @@ def get_ai_config(
         mode = "local"
     else:
         mode = "hybrid"
+    persisted = is_vault_persisted(session) or bool(cloud_ready)
     return {
         "mode": mode,
         "active_engine": active_engine,
         "cloud_configured": cloud_ready,
+        "vault_persisted": persisted,
+        "vault_status_label": "Persisted in Vault • Survives Restarts" if persisted else "Not Configured",
         "cloud_engine_label": "ContextVault Neural v2",
         "local_engine_label": "Local Vault v2",
         "retrieval_label": "Hybrid Vector + Keyword",
@@ -1883,6 +1946,7 @@ def start_audio_interview_endpoint(
                 document,
                 tech_tags=payload.tech_tags,
                 role_focus=payload.role_focus,
+                jd_text=payload.jd_text,
                 difficulty=payload.difficulty,
                 language=payload.language or "auto",
                 settings=gen_settings,
@@ -1894,6 +1958,37 @@ def start_audio_interview_endpoint(
     _record_usage_start(session, user, "audio_interview", document.file_id)
     session.commit()
     return result
+
+
+@app.post("/documents/{file_id}/interview/audio/prefetch")
+def prefetch_audio_interview_endpoint(
+    file_id: str,
+    payload: AudioInterviewPrefetchRequest,
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, object]:
+    document = _owned_document(session, file_id, user, min_role="viewer")
+    gen_settings = _resolve_gen_settings(settings, payload.mode, session)
+    try:
+        with _llm_policy(session, gen_settings, task_type="audio_interview", payload=payload):
+            return interview.prefetch_next_audio_question(
+                session,
+                document,
+                current_question=payload.current_question,
+                last_user_answer=payload.last_user_answer,
+                last_verdict=payload.last_verdict,
+                tech_tags=payload.tech_tags,
+                jd_text=payload.jd_text,
+                history=payload.history,
+                difficulty=payload.difficulty,
+                language=payload.language or "auto",
+                settings=gen_settings,
+            )
+    except FailoverPermissionRequiredError:
+        raise
+    except (OllamaError, GeminiError) as exc:
+        raise HTTPException(status_code=503, detail=llm.sanitize_error_message(exc)) from None
 
 
 @app.post("/documents/{file_id}/interview/audio/turn")
@@ -1916,9 +2011,11 @@ def audio_interview_turn_endpoint(
                 expected_points=payload.expected_points,
                 user_answer=payload.user_answer,
                 tech_tags=payload.tech_tags,
+                jd_text=payload.jd_text,
                 history=payload.history,
                 difficulty=payload.difficulty,
                 language=payload.language or "auto",
+                eval_only=payload.eval_only,
                 settings=gen_settings,
             )
     except FailoverPermissionRequiredError:

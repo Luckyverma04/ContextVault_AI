@@ -16,13 +16,28 @@ _SALT = b"contextvault"
 _INFO = b"stored-secrets-v1"
 
 
+def _candidate_secrets(key_material: str | None = None) -> list[str]:
+    """Ordered stable secret candidates so persisted vault rows survive restarts or env updates."""
+    raw = [
+        key_material,
+        os.getenv("VAULT_MASTER_KEY"),
+        os.getenv("SECRETS_KEY"),
+        os.getenv("SECRET_KEY"),
+        os.getenv("AUTH_JWT_SECRET"),
+        os.getenv("JWT_SECRET"),
+        os.getenv("DATABASE_URL"),
+        "dev-only-contextvault-secret",
+    ]
+    out: list[str] = []
+    for item in raw:
+        cleaned = (item or "").strip()
+        if cleaned and cleaned not in out:
+            out.append(cleaned)
+    return out
+
+
 def _derive_key(key_material: str | None = None) -> bytes:
-    secret = (
-        key_material
-        or os.getenv("SECRETS_KEY")
-        or os.getenv("AUTH_JWT_SECRET")
-        or "dev-only-contextvault-secret"
-    )
+    secret = _candidate_secrets(key_material)[0]
     return HKDF(
         algorithm=hashes.SHA256(),
         length=32,
@@ -48,7 +63,7 @@ def encrypt(plain: str | None, *, key_material: str | None = None) -> str | None
 
 
 def decrypt(value: str | None, *, key_material: str | None = None) -> str:
-    """Decrypt an `enc:v1:` payload; plaintext values pass through unchanged."""
+    """Decrypt an `enc:v1:` payload; tries fallback secret candidates cleanly unless explicit `key_material` fails."""
     if not value:
         return ""
     if not is_encrypted(value):
@@ -58,11 +73,19 @@ def decrypt(value: str | None, *, key_material: str | None = None) -> str:
         iv = base64.b64decode(iv_b64)
         tag = base64.b64decode(tag_b64)
         ct = base64.b64decode(ct_b64)
-        aes = AESGCM(_derive_key(key_material))
-        return aes.decrypt(iv, ct + tag, None).decode("utf-8")
-    except (ValueError, InvalidTag):
-        log.warning("Stored encrypted secret could not be decrypted (check SECRETS_KEY / AUTH_JWT_SECRET).")
+    except ValueError:
+        log.warning("Stored encrypted secret payload was malformed.")
         return ""
+
+    candidates = [key_material] if key_material is not None else _candidate_secrets()
+    for secret in candidates:
+        try:
+            aes = AESGCM(_derive_key(secret))
+            return aes.decrypt(iv, ct + tag, None).decode("utf-8")
+        except InvalidTag:
+            continue
+    log.warning("Stored encrypted secret could not be decrypted (check VAULT_MASTER_KEY / SECRETS_KEY / AUTH_JWT_SECRET).")
+    return ""
 
 
 def redact_secret(text: object, *secrets_to_mask: str | None) -> str:

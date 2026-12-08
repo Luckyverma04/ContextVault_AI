@@ -334,3 +334,25 @@ test('Phase 11: multi-provider key vault, file-first upload gate, Audio Intervie
   assert.equal(permErr.cooldown_seconds, 45);
   assert.equal(permErr.backup_label, 'Fast Edge Engine #1');
 });
+
+test('Phase 12: persistent vault status survives session clear and audio prefetch chains connected follow-ups', async () => {
+  const { clearUserBrowserState } = await import('../src/utils/chime.ts');
+  await mockApi.updateAdminAiConfig({ cloud_api_key: 'sk-persistent-vault-7788' });
+  const beforeClear = await mockApi.aiConfig();
+  assert.equal(beforeClear.vault_persisted, true);
+  assert.match(beforeClear.vault_status_label ?? '', /Survives Restarts/);
+
+  clearUserBrowserState('member@example.com');
+  const afterClear = await mockApi.adminAiConfig();
+  assert.equal(afterClear.cloud_configured, true);
+  assert.equal(afterClear.vault_persisted, true);
+
+  const prefetched = await mockApi.prefetchAudioInterview('doc-1', {
+    current_question: 'How does connection pooling work?',
+    last_user_answer: 'We bound pool_size and release sessions before streaming.',
+    last_verdict: 'Strong',
+    tech_tags: ['Python', 'PostgreSQL'],
+  });
+  assert.ok(prefetched.question.length > 0);
+  assert.match(prefetched.connection_rationale, /We bound pool_size/);
+});

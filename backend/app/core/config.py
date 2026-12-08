@@ -456,13 +456,39 @@ def set_db_setting(session, key: str, value: str | None, *, actor_user_id=None) 
         row.updated_by = actor_user_id
 
 
-def sync_runtime_settings_from_db(session) -> None:
-    """Load persisted encrypted Cloud API key & multi-provider vault from PostgreSQL on startup."""
+def is_vault_persisted(session=None) -> bool:
+    """Return True when an encrypted key or provider vault exists in PostgreSQL `system_settings`."""
+    if session is None or not hasattr(session, "get"):
+        return False
     try:
-        stored = get_db_setting(session, "cloud_api_key")
-        if stored:
-            set_runtime_cloud_api_key(stored)
-        load_provider_vault(session)
+        from app.db.models import SystemSetting
+
+        for k in ("provider_vault", "cloud_api_key"):
+            row = session.get(SystemSetting, k)
+            if row is not None and bool(getattr(row, "encrypted_value", "")):
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def sync_runtime_settings_from_db(session) -> None:
+    """Load persisted encrypted Cloud API key & multi-provider vault from PostgreSQL on startup/reload."""
+    if session is None or not hasattr(session, "get"):
+        return
+    try:
+        stored_key = get_db_setting(session, "cloud_api_key")
+        vault = load_provider_vault(session)
+        if not stored_key:
+            primary_keys = ((vault.get("providers") or {}).get("cloud_primary") or {}).get("keys") or []
+            stored_key = next(
+                (str(k.get("api_key") or "").strip() for k in primary_keys if k.get("enabled", True) and k.get("api_key")),
+                None,
+            )
+        if stored_key:
+            set_runtime_cloud_api_key(stored_key)
+            if not (os.getenv("GEMINI_API_KEY") or "").strip():
+                os.environ["GEMINI_API_KEY"] = stored_key
     except Exception:
         pass
 

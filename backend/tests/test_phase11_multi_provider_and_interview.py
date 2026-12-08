@@ -395,3 +395,100 @@ def test_jd_question_engine_and_ask_inside(monkeypatch):
     assert "[1]" in inside["answer"]
     assert len(inside["citations"]) == 1
     assert len(inside["suggested_follow_ups"]) == 2
+
+
+def test_vault_survives_simulated_restart_and_master_key_rotation(monkeypatch):
+    sess = _FakeVaultSession()
+    monkeypatch.setenv("DATABASE_URL", "postgresql://user:pass@localhost/contextvault")
+    monkeypatch.delenv("VAULT_MASTER_KEY", raising=False)
+    monkeypatch.delenv("SECRETS_KEY", raising=False)
+
+    admin = SimpleNamespace(id=uuid.uuid4(), email="admin@example.com", is_active=True, is_admin=True)
+    member = SimpleNamespace(id=uuid.uuid4(), email="member@example.com", is_active=True, is_admin=False)
+    monkeypatch.setattr(api_main, "record_audit", lambda *_a, **_kw: None)
+
+    saved = api_main.update_admin_ai_config(
+        api_main.AdminAiConfigUpdateRequest(
+            cloud_api_key="AIzaSy-persistent-restart-1234",
+            provider_updates={"fast_edge": {"add_key": "edge-persistent-5678", "add_key_label": "Edge #1"}},
+        ),
+        admin,
+        sess,
+        Settings(gemini_api_key=None),
+    )
+    assert saved["vault_persisted"] is True
+    assert "Survives Restarts" in saved["vault_status_label"]
+
+    # Simulate process restart + user session logout + VAULT_MASTER_KEY newly introduced while DATABASE_URL encrypted DB rows
+    core_config._runtime_cloud_api_key = None
+    core_config._runtime_provider_vault = None
+    os.environ.pop("GEMINI_API_KEY", None)
+    monkeypatch.setenv("VAULT_MASTER_KEY", "newly-rotated-master-key")
+
+    health = api_main.health_check(sess, Settings(gemini_api_key=None))
+    assert health["ok"] is True
+    assert health["cloud_configured"] is True
+    assert health["vault_persisted"] is True
+
+    sys_cfg = api_main.get_ai_config(member, sess, Settings(gemini_api_key=None))
+    assert sys_cfg["cloud_configured"] is True
+    assert sys_cfg["vault_persisted"] is True
+
+    resolved = api_main._resolve_gen_settings(Settings(gemini_api_key=None), "cloud", sess)
+    assert resolved.gemini_api_key == "AIzaSy-persistent-restart-1234"
+
+
+def test_connected_prefetch_and_eval_only_audio_turn(monkeypatch):
+    doc = SimpleNamespace(file_id="doc-res", name="resume.pdf", source_type="pdf", extra_metadata={})
+    chunks = [
+        SimpleNamespace(id=1, file_id="doc-res", title="resume.pdf", text="Architected FastAPI SSE streaming with Redis rate limiting.", start=0.0, end=0.0, source_type="pdf", locator={"page_start": 1}, number="01"),
+    ]
+    monkeypatch.setattr(interview, "_load_document_chunks", lambda *_a, **_kw: chunks)
+
+    seen_prompts: list[str] = []
+
+    def fake_gen(prompt, *_a, **_kw):
+        seen_prompts.append(prompt)
+        return {
+            "question": "Since you mentioned Redis sliding windows, how do you handle fail-open vs fail-closed if Redis drops?",
+            "focus_tag": "Redis",
+            "expected_points": ["Fail-open policy", "Local fallback limiter", "Alerting"],
+            "interviewer_note": "Discuss availability vs strict enforcement.",
+            "connection_rationale": "Building on your Redis sliding-window answer (Strong)",
+            "ref": 1,
+        }
+
+    prefetched = interview.prefetch_next_audio_question(
+        SimpleNamespace(),
+        doc,
+        current_question="How did you rate-limit your FastAPI gateway?",
+        last_user_answer="I used a Redis sliding window script.",
+        last_verdict="Strong",
+        tech_tags=["Python", "Redis"],
+        jd_text="Need resilient distributed rate limiting.",
+        settings=Settings(),
+        generate_json_fn=fake_gen,
+    )
+    assert "Redis sliding window" in seen_prompts[-1]
+    assert "Strong" in seen_prompts[-1]
+    assert prefetched["focus_tag"] == "Redis"
+    assert "Redis sliding-window" in prefetched["connection_rationale"]
+
+    eval_only_res = interview.evaluate_audio_interview_turn(
+        SimpleNamespace(),
+        doc,
+        question="How did you rate-limit your FastAPI gateway?",
+        user_answer="I used Redis sliding windows with atomic Lua scripts.",
+        eval_only=True,
+        settings=Settings(),
+        generate_json_fn=lambda *_a, **_kw: {
+            "score": 9,
+            "verdict": "Strong",
+            "strengths": ["Mentioned atomic Lua sliding windows"],
+            "missed_points": [],
+            "improved_answer": "Atomic Lua sliding windows prevent race conditions [1].",
+            "connection_rationale": "Ready to advance deeper.",
+        },
+    )
+    assert eval_only_res["score"] == 9
+    assert eval_only_res["verdict"] == "Strong"

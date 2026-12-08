@@ -236,9 +236,16 @@ export function AdminKeyModal({
                 <p className="text-xs font-medium text-slate-300">Primary Slot Status</p>
                 <p className="mt-0.5 text-sm font-semibold text-white">{config?.masked_key ?? 'Not Configured'}</p>
               </div>
-              <span className="status-badge" data-status={config?.cloud_configured ? 'READY' : 'FAILED'}>
-                {config?.cloud_configured ? '⚡ Multi-Engine Ready' : 'Not Configured'}
-              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                {config?.vault_persisted && (
+                  <span className="rounded-full border border-emerald-300/35 bg-emerald-400/15 px-3 py-1 text-[11px] font-semibold text-emerald-100">
+                    🔒 {config.vault_status_label ?? 'Persisted in Vault • Survives Restarts'}
+                  </span>
+                )}
+                <span className="status-badge" data-status={config?.cloud_configured ? 'READY' : 'FAILED'}>
+                  {config?.cloud_configured ? '⚡ Multi-Engine Ready' : 'Not Configured'}
+                </span>
+              </div>
             </div>
 
             {config?.provider_slots && config.provider_slots.length > 0 && (

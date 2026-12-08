@@ -1,7 +1,7 @@
 import { lazy, memo, Suspense, useEffect, useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
 import type {
-  AiConfig, AiMode, AskInsideResponse, AudioInterviewStartResponse, AudioInterviewTurnResponse, DocumentTechProfile, JdQuestionsResponse, Message, Source, StudyDeck, StudyFlashcard, StudyKit, StudyLanguage, StudyMcq, StudyProgress, StudyViva, VaultDocument, VivaEvaluation, WeakSpotDrillResponse,
+  AiConfig, AiMode, AskInsideResponse, AudioInterviewPrefetchResponse, AudioInterviewStartResponse, AudioInterviewTurnResponse, DocumentTechProfile, JdQuestionsResponse, Message, Source, StudyDeck, StudyFlashcard, StudyKit, StudyLanguage, StudyMcq, StudyProgress, StudyViva, VaultDocument, VivaEvaluation, WeakSpotDrillResponse,
 } from '../api/client';
 import { CitationMessage } from './CitationPreview';
 import { EngineSelector } from './EngineSelector';
@@ -49,6 +49,7 @@ export function StudyWorkspace({
   onEvaluateViva,
   onLoadTechProfile,
   onStartAudioInterview,
+  onPrefetchAudioInterview,
   onAudioInterviewTurn,
   onTranscribeAudio,
   onGenerateJdQuestions,
@@ -89,8 +90,9 @@ export function StudyWorkspace({
   onSaveProgress: (update: Partial<StudyProgress> & { quiz_score?: number; quiz_total?: number }) => void;
   onEvaluateViva: (item: StudyViva, userAnswer: string) => Promise<VivaEvaluation>;
   onLoadTechProfile: (docId: string) => Promise<DocumentTechProfile>;
-  onStartAudioInterview: (docId: string, payload: { tech_tags: string[]; role_focus?: string; difficulty: 'Easy' | 'Medium' | 'Hard' }) => Promise<AudioInterviewStartResponse>;
-  onAudioInterviewTurn: (docId: string, payload: { question: string; expected_points: string[]; user_answer: string; tech_tags: string[]; history: Array<{ question: string; answer: string }>; difficulty: 'Easy' | 'Medium' | 'Hard' }) => Promise<AudioInterviewTurnResponse>;
+  onStartAudioInterview: (docId: string, payload: { tech_tags: string[]; role_focus?: string; jd_text?: string; difficulty: 'Easy' | 'Medium' | 'Hard' }) => Promise<AudioInterviewStartResponse>;
+  onPrefetchAudioInterview?: (docId: string, payload: { current_question: string; last_user_answer?: string; last_verdict?: string; tech_tags: string[]; jd_text?: string; history: Array<{ question: string; answer: string }>; difficulty: 'Easy' | 'Medium' | 'Hard' }) => Promise<AudioInterviewPrefetchResponse>;
+  onAudioInterviewTurn: (docId: string, payload: { question: string; expected_points: string[]; user_answer: string; tech_tags: string[]; jd_text?: string; history: Array<{ question: string; answer: string }>; difficulty: 'Easy' | 'Medium' | 'Hard'; eval_only?: boolean }) => Promise<AudioInterviewTurnResponse>;
   onTranscribeAudio?: (blob: Blob) => Promise<{ text: string; engine: string }>;
   onGenerateJdQuestions: (docId: string, payload: { jd_text: string; difficulty: 'Easy' | 'Medium' | 'Hard' }) => Promise<JdQuestionsResponse>;
   onAskInside: (payload: { docId: string; context_type: string; question_text: string; user_follow_up: string; model_answer?: string; user_answer?: string }) => Promise<AskInsideResponse>;
@@ -447,6 +449,7 @@ export function StudyWorkspace({
               language={language}
               onLoadTechProfile={onLoadTechProfile}
               onStartInterview={payload => onStartAudioInterview(activeDocId, payload)}
+              onPrefetchNext={onPrefetchAudioInterview ? payload => onPrefetchAudioInterview(activeDocId, payload) : undefined}
               onSubmitTurn={payload => onAudioInterviewTurn(activeDocId, payload)}
               onTranscribeAudio={onTranscribeAudio}
               onAskInside={onAskInside}
