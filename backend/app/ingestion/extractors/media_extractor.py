@@ -49,6 +49,7 @@ CACHE_VERSION = 1
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 _NO_AUDIO_HINTS = ("does not contain any stream", "matches no streams", "no audio")
+MEDIA_WINDOW_SECONDS = 60.0
 
 
 # ---- transcript cache ----------------------------------------------------------------------
@@ -101,6 +102,58 @@ def store_cached_segments(settings: Settings, sha256: str, segments: list[dict],
             os.unlink(tmp_name)
 
 
+def media_windows(segments: list[dict], window_seconds: float = MEDIA_WINDOW_SECONDS) -> list[list[dict]]:
+    """Group transcript segments into stable chronological time windows."""
+    if window_seconds <= 0:
+        raise ValueError("window_seconds must be positive")
+    windows: dict[int, list[dict]] = {}
+    for segment in sorted(segments, key=lambda item: (float(item["start"]), float(item["end"]))):
+        index = int(float(segment["start"]) // window_seconds)
+        windows.setdefault(index, []).append(segment)
+    return [windows[index] for index in sorted(windows)]
+
+
+def _checkpoint_windows(segments: list[dict], checkpoint: dict | None) -> tuple[list[list[dict]], int]:
+    windows = media_windows(segments)
+    checkpoint = checkpoint or {}
+    completed = int(checkpoint.get("last_completed_window_index", -1))
+    prior = checkpoint.get("extracted_segments") or []
+    merged: dict[tuple[float, float, str], dict] = {
+        (float(item["start"]), float(item["end"]), str(item["text"])): item for item in prior
+        if isinstance(item, dict) and {"start", "end", "text"} <= item.keys()
+    }
+    return windows, completed
+
+
+def merge_media_checkpoint(segments: list[dict], checkpoint: dict | None = None,
+                           save: callable | None = None) -> list[dict]:
+    """Resume window processing and persist each completed window atomically.
+
+    Whisper transcript extraction is local; the checkpoint is applied to the expensive
+    downstream media-window assembly, so a retry never duplicates already completed windows.
+    """
+    windows, completed = _checkpoint_windows(segments, checkpoint)
+    prior = (checkpoint or {}).get("extracted_segments") or []
+    merged: dict[tuple[float, float, str], dict] = {
+        (float(item["start"]), float(item["end"]), str(item["text"])): item
+        for item in prior if isinstance(item, dict) and {"start", "end", "text"} <= item.keys()
+    }
+    for index, window in enumerate(windows):
+        if index <= completed:
+            continue
+        for item in window:
+            normalized = {"start": float(item["start"]), "end": float(item["end"]), "text": str(item["text"])}
+            merged[(normalized["start"], normalized["end"], normalized["text"])] = normalized
+        ordered = sorted(merged.values(), key=lambda item: (item["start"], item["end"], item["text"]))
+        if save:
+            save({
+                "last_completed_window_index": index,
+                "last_completed_timestamp_sec": float(window[-1]["end"]),
+                "extracted_segments": ordered,
+            })
+    return sorted(merged.values(), key=lambda item: (item["start"], item["end"], item["text"]))
+
+
 # ---- transcription ---------------------------------------------------------------------------
 def _safe(message: str, limit: int = 300) -> str:
     return " ".join(_CONTROL.sub(" ", message).split())[-limit:]
@@ -144,6 +197,8 @@ def extract(path: Path, limits: SafetyLimits, ctx: ExtractionContext) -> Extract
         segments, text = _transcribe(path, ctx.sha256, settings)
         store_cached_segments(settings, ctx.sha256, segments, text)  # also caches "no speech"
 
+    if ctx.media_checkpoint is not None or ctx.save_media_checkpoint is not None:
+        segments = merge_media_checkpoint(segments, ctx.media_checkpoint, ctx.save_media_checkpoint)
     windows = merge_segments(segments, settings.chunk_target_seconds, settings.chunk_overlap_seconds)
     if not windows:
         raise IngestionError(ErrorCode.EMPTY_CONTENT, "No speech was detected in the recording.")

@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import csv
+import copy
 from datetime import datetime, timezone
 import io
 import logging
+import hashlib
+import json
 import re
 from typing import TYPE_CHECKING, Any, Callable, Sequence
 
@@ -356,6 +359,19 @@ def generate_study_kit_from_chunks(
     return normalize_study_kit(raw, ref_map, provider=provider, model=model)
 
 
+def _combine_study_parts(parts: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    kit = dict(parts[0])
+    kit["summary"] = {
+        "overview": "\n\n".join(p["summary"]["overview"] for p in parts),
+        **{key: [item for p in parts for item in p["summary"][key]]
+           for key in ("key_takeaways", "definitions", "highlights")},
+    }
+    for key in ("mcqs", "flashcards", "viva_questions"):
+        kit[key] = [{**item, "id": f"{key}-{i}"} for i, item in enumerate(
+            (item for p in parts for item in p[key]), 1)]
+    return kit
+
+
 def generate_and_save_study_kit(
     session: Session,
     document: Document,
@@ -371,15 +387,76 @@ def generate_and_save_study_kit(
             select(Chunk).where(Chunk.file_id == document.file_id).order_by(Chunk.id)
         )
     )
-    kit = generate_study_kit_from_chunks(
-        document.name,
-        chunks,
-        settings,
-        generate_json_fn=generate_json_fn,
-    )
+    if not chunks:
+        raise ValueError("No text chunks are available for this document yet.")
+    fingerprint = hashlib.sha256(json.dumps(
+        [(c.id, c.text) for c in chunks], ensure_ascii=False
+    ).encode()).hexdigest()
+    meta = dict(document.extra_metadata or {})
+    checkpoint = meta.get("study_kit_checkpoint") or {}
+    parts = list(checkpoint.get("parts", [])) if checkpoint.get("fingerprint") == fingerprint else []
+    cursor = int(checkpoint.get("resume_from_segment", len(parts) * 8)) if parts else 0
+    batch_size = max(1, min(8, int(checkpoint.get("batch_size", 8))))
+    # Completed batches are committed before the next provider request. Retrying a
+    # failed request therefore never re-runs already completed batches.
+    while cursor < len(chunks):
+        batch = chunks[cursor:cursor + batch_size]
+        meta = dict(document.extra_metadata or {})
+        meta["study_kit_checkpoint"] = {
+            "fingerprint": fingerprint, "parts": parts,
+            "resume_from_segment": cursor, "batch_size": batch_size,
+            "resume_timestamp": float(batch[0].start or 0),
+        }
+        document.extra_metadata = meta
+        session.commit()
+        try:
+            part = generate_study_kit_from_chunks(document.name, batch, settings, generate_json_fn=generate_json_fn)
+        except Exception as exc:
+            from app.services.gemini import is_context_limit
+            if is_context_limit(exc) and batch_size > 1:
+                batch_size = max(1, batch_size // 2)
+                continue
+            if is_context_limit(exc) and batch_size == 1:
+                source = batch[0]
+                text = source.text or ""
+                if len(text) < 2:
+                    raise
+                slice_size = max(1200, min(6000, len(text) // 2))
+                overlap = min(500, max(100, slice_size // 10))
+                step = max(1, slice_size - overlap)
+                sub_parts: list[dict[str, Any]] = []
+                for start in range(0, len(text), step):
+                    fragment = copy.copy(source)
+                    fragment.text = text[start:start + slice_size]
+                    if not fragment.text:
+                        break
+                    sub_parts.append(generate_study_kit_from_chunks(
+                        document.name, [fragment], settings, generate_json_fn=generate_json_fn
+                    ))
+                    if start + slice_size >= len(text):
+                        break
+                if sub_parts:
+                    part = _combine_study_parts(sub_parts)
+                else:
+                    raise
+            else:
+                raise
+        parts = [*parts, part]
+        cursor += len(batch)
+        meta = dict(document.extra_metadata or {})
+        meta["study_kit_checkpoint"] = {
+            "fingerprint": fingerprint, "parts": parts,
+            "resume_from_segment": cursor, "batch_size": batch_size,
+            "last_completed_segment_index": cursor - 1,
+            "last_completed_timestamp_sec": float(batch[-1].end or 0),
+        }
+        document.extra_metadata = meta
+        session.commit()
+    kit = _combine_study_parts(parts)
     meta = dict(document.extra_metadata or {})
     meta["study_kit"] = kit
     meta["study_kit_status"] = "ready"
+    meta.pop("study_kit_checkpoint", None)
     meta.pop("study_kit_error", None)
     document.extra_metadata = meta
     session.commit()

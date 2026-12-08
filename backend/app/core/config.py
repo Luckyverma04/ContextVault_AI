@@ -52,9 +52,11 @@ class Settings:
     embed_batch_size: int = 32
     embed_concurrency: int = 4
 
-    # Gemini (optional). With a key, generation uses Gemini and falls back to Ollama on failure.
+    # Cloud / local inference configuration
     gemini_api_key: Optional[str] = field(default=None, repr=False)
     gemini_model: str = "gemini-3.8-flash"
+    gemini_fallback_model: str = "gemini-3.1-flash-lite"
+    gemini_flash_fallback_chain: str = "gemini-3.1-flash-lite"
     gemini_embed_model: str = "gemini-embedding-001"
     gemini_embed_dim: int = 1024  # must match the PostgreSQL vector(1024) column
     llm_provider: str = "auto"    # auto | gemini | ollama  (text generation)
@@ -171,6 +173,8 @@ def get_settings() -> Settings:
     return Settings(
         gemini_api_key=gemini_api_key,
         gemini_model=_env("GEMINI_MODEL", Settings.gemini_model),
+        gemini_fallback_model=_env("GEMINI_FALLBACK_MODEL", Settings.gemini_fallback_model),
+        gemini_flash_fallback_chain=_env("GEMINI_FLASH_FALLBACK_CHAIN", Settings.gemini_flash_fallback_chain),
         gemini_embed_model=gemini_embed_model,
         gemini_embed_dim=int(_env("GEMINI_EMBED_DIM", str(Settings.gemini_embed_dim))),
         llm_provider=llm_provider,
@@ -230,3 +234,48 @@ def get_settings() -> Settings:
             Path(os.environ["TRANSCRIPT_CACHE_DIR"]).expanduser() if os.getenv("TRANSCRIPT_CACHE_DIR") else None
         ),
     )
+
+
+def masked_api_key(api_key: str | None) -> tuple[str, str | None]:
+    """Return a display-safe key status string and last-4 characters."""
+    cleaned = (api_key or "").strip()
+    if not cleaned:
+        return "Not Configured", None
+    last4 = cleaned[-4:] if len(cleaned) >= 4 else cleaned
+    return f"Configured ••••{last4}", last4
+
+
+def persist_cloud_api_key(api_key: str | None, env_path: Path | None = None) -> str | None:
+    """Update the Cloud AI API key in-memory immediately and persist it cleanly to `.env`."""
+    cleaned = (api_key or "").strip() or None
+    if cleaned and any(char in cleaned for char in "\r\n\x00"):
+        raise ValueError("Cloud AI API key contains invalid control characters.")
+    encoded = "'" + cleaned.replace("\\", "\\\\").replace("'", "\\'") + "'" if cleaned else ""
+    if cleaned is None:
+        os.environ.pop("GEMINI_API_KEY", None)
+        os.environ.pop("GOOGLE_API_KEY", None)
+    else:
+        os.environ["GEMINI_API_KEY"] = cleaned
+
+    target = env_path or (REPO_ROOT / ".env")
+    existing_lines: list[str] = []
+    if target.exists():
+        existing_lines = target.read_text(encoding="utf-8").splitlines()
+
+    updated_lines: list[str] = []
+    wrote_key = False
+    for line in existing_lines:
+        stripped = line.strip()
+        if stripped.startswith("GEMINI_API_KEY=") or stripped.startswith("GOOGLE_API_KEY="):
+            if stripped.startswith("GEMINI_API_KEY=") and cleaned is not None and not wrote_key:
+                updated_lines.append(f"GEMINI_API_KEY={encoded}")
+                wrote_key = True
+            continue
+        updated_lines.append(line)
+
+    if cleaned is not None and not wrote_key:
+        updated_lines.append(f"GEMINI_API_KEY={encoded}")
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("\n".join(updated_lines) + ("\n" if updated_lines else ""), encoding="utf-8")
+    return cleaned

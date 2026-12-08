@@ -1,5 +1,5 @@
 export type UploadStatus = 'UPLOADING' | 'UPLOADED' | 'PROCESSING' | 'READY' | 'FAILED';
-export type AiMode = 'auto' | 'gemini' | 'ollama';
+export type AiMode = 'auto' | 'cloud' | 'local';
 
 export type UploadJob = {
   id: string; name: string; status: UploadStatus; size_bytes: number;
@@ -32,22 +32,33 @@ export type VaultDocument = {
   study_progress?: StudyProgress;
 };
 
-export type Profile = { id: string; email: string; is_admin: boolean };
+export type Profile = { id: string; email: string; is_admin: boolean; role?: 'ADMIN' | 'MEMBER' };
 export type Conversation = { id: string; title: string };
 export type Source = { ref: number; title: string; file_id: string; score: number; start?: number; end?: number; source_type?: string; locator_label?: string };
 export type Message = { id: number; role: string; content: string; citations: Source[] };
 export type Answer = { answer: string; grounded: boolean; sources: Source[]; retrieved_sources: Source[] };
 export type AiConfig = {
   mode: 'cloud' | 'local' | 'hybrid';
-  llm_provider: AiMode;
-  active_llm_provider: 'gemini' | 'ollama';
-  embed_provider: 'gemini' | 'ollama';
-  gemini_configured: boolean;
-  gemini_model: string;
-  ollama_llm_model: string;
-  embed_model: string;
+  active_engine: 'cloud' | 'local';
+  cloud_configured: boolean;
+  cloud_engine_label: string;
+  local_engine_label: string;
+  retrieval_label: string;
+  embed_mode: 'cloud' | 'local';
   top_k: number;
   min_score: number;
+};
+export type AdminAiConfig = {
+  cloud_configured: boolean;
+  masked_key: string;
+  key_last4: string | null;
+  active_engine: 'cloud' | 'local';
+  cloud_engine_label: string;
+  local_engine_label: string;
+  retrieval_label: string;
+  top_k: number;
+  min_score: number;
+  connection_test?: { ok: boolean; message: string } | null;
 };
 
 export type StudyDefinition = { term: string; definition: string; citation?: Source | null };
@@ -241,8 +252,16 @@ export function createApi(token = '') {
 
   return {
     login: (email: string, password: string) => post<{ access_token: string }>('/auth/login', { email, password }),
+    register: (email: string, password: string) => post<{ access_token: string }>('/auth/register', { email, password }),
     me: () => request<Profile>('/me'),
     aiConfig: () => request<AiConfig>('/system/ai-config'),
+    adminAiConfig: () => request<AdminAiConfig>('/admin/ai-config'),
+    updateAdminAiConfig: (payload: { cloud_api_key?: string; clear_key?: boolean; test_connection?: boolean }) =>
+      request<AdminAiConfig>('/admin/ai-config', {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+      }),
+    testAdminAiConfig: (cloud_api_key?: string) =>
+      post<{ ok: boolean; message: string }>('/admin/ai-config/test', cloud_api_key ? { cloud_api_key } : {}),
     documents: () => request<VaultDocument[]>('/documents'),
     deleteDocument: (id: string) => request<{ deleted: string }>(`/documents/${encodeURIComponent(id)}`, { method: 'DELETE' }),
     studyKit: (id: string) => request<StudyKitResponse>(`/documents/${encodeURIComponent(id)}/study-kit`),

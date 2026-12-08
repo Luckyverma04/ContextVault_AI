@@ -65,6 +65,14 @@ def clear_job_progress(job_id: uuid.UUID | str) -> None:
         _job_progress.pop(str(job_id), None)
 
 
+def _save_processing_metadata(job_id: uuid.UUID, values: dict[str, object], *, replace: bool = False) -> None:
+    with get_session_factory()() as session:
+        job = session.get(UploadJob, job_id)
+        if job is not None:
+            job.processing_metadata = dict(values) if replace else {**(job.processing_metadata or {}), **values}
+            session.commit()
+
+
 def _set_status(job_id: uuid.UUID, settings: Settings, status: str, *, document_id: str | None = None,
                 **values: object) -> None:
     with get_session_factory()() as session:  # shared pool: no engine is built per update
@@ -96,6 +104,7 @@ def process_upload_job(job_id: uuid.UUID, settings: Settings, engine_mode: str |
             owner_id = job.owner_id
             object_key = job.object_key
             original_name = job.original_name
+            processing_metadata = dict(job.processing_metadata or {})
 
         set_job_progress(job_id, "downloading", 15, f"Preparing {original_name}...")
         object_store = create_object_store(settings)
@@ -113,6 +122,10 @@ def process_upload_job(job_id: uuid.UUID, settings: Settings, engine_mode: str |
                 llm.embed_texts,
                 store=store,
                 on_progress=lambda stage, pct, detail: set_job_progress(job_id, stage, min(88, pct), detail),
+                media_checkpoint=processing_metadata.get("media_checkpoint"),
+                save_media_checkpoint=lambda checkpoint: _save_processing_metadata(
+                    job_id, {"media_checkpoint": checkpoint}
+                ),
             )
             outcome = report.outcomes[0] if report.outcomes else None
             if outcome is None or outcome.status.value in {"failed", "skipped"}:
@@ -121,12 +134,14 @@ def process_upload_job(job_id: uuid.UUID, settings: Settings, engine_mode: str |
                 _set_status(job_id, settings, "FAILED", error_message=message)
             else:
                 if outcome.file_id:
+                    _save_processing_metadata(job_id, {"document_id": outcome.file_id})
                     gen_settings = settings
-                    if engine_mode in {"auto", "gemini", "ollama"}:
-                        if engine_mode == "gemini" and not settings.gemini_api_key:
-                            raise ValueError("GEMINI_API_KEY is not configured for this upload.")
-                        if engine_mode != "gemini" or settings.gemini_api_key:
-                            gen_settings = dataclasses.replace(settings, llm_provider=engine_mode)
+                    normalized_mode = llm.normalize_mode_alias(engine_mode)
+                    if normalized_mode in {"auto", "gemini", "ollama"}:
+                        if normalized_mode == "gemini" and not settings.gemini_api_key:
+                            raise ValueError("Cloud AI Engine API key is not configured for this upload.")
+                        if normalized_mode != "gemini" or settings.gemini_api_key:
+                            gen_settings = dataclasses.replace(settings, llm_provider=normalized_mode)
                     set_job_progress(
                         job_id,
                         "study_kit",
@@ -149,20 +164,24 @@ def process_upload_job(job_id: uuid.UUID, settings: Settings, engine_mode: str |
                             if doc is not None:
                                 meta = dict(doc.extra_metadata or {})
                                 meta["study_kit_status"] = "failed"
-                                meta["study_kit_error"] = str(kit_exc)[:300]
+                                meta["study_kit_error"] = llm.sanitize_error_message(kit_exc)[:300]
                                 doc.extra_metadata = meta
                                 err_session.commit()
+                        _set_status(job_id, settings, "FAILED", error_message="Cloud AI Engine processing paused. Retry to resume saved progress.")
+                        return
 
                 set_job_progress(job_id, "ready", 100, f"Indexed {outcome.chunks} chunks · Study kit ready")
                 _set_status(
                     job_id, settings, "READY", completed_at=datetime.now(timezone.utc), error_message=None,
                     document_id=outcome.file_id,
                 )
+                _save_processing_metadata(job_id, {}, replace=True)
         finally:
             store.close()
     except Exception as exc:  # worker boundary: persist a safe message and keep the process alive
-        set_job_progress(job_id, "failed", 0, str(exc)[:300])
-        _set_status(job_id, settings, "FAILED", error_message=str(exc)[:1000])
+        safe_error = llm.sanitize_error_message(exc)
+        set_job_progress(job_id, "failed", 0, safe_error[:300])
+        _set_status(job_id, settings, "FAILED", error_message=safe_error[:1000])
     finally:
         if temp_dir is not None:
             shutil.rmtree(temp_dir, ignore_errors=True)

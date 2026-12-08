@@ -1,5 +1,5 @@
 import type {
-  AiConfig, Conversation, Message, StudyDeck, StudyDeckCreateRequest, StudyKit, StudyKitResponse, StudyProgress, UploadJob, VivaEvaluateRequest, VivaEvaluation, WeakSpotDrillResponse,
+  AdminAiConfig, AiConfig, Conversation, Message, StudyDeck, StudyDeckCreateRequest, StudyKit, StudyKitResponse, StudyProgress, UploadJob, VivaEvaluateRequest, VivaEvaluation, WeakSpotDrillResponse,
 } from './client';
 import { buildAnkiCsv, buildStudyKitMarkdown } from '../utils/exportUtils.ts';
 
@@ -10,6 +10,7 @@ type State = {
   conversations: MockConversation[];
   progress: Record<string, StudyProgress>;
   decks: StudyDeck[];
+  adminKey?: string | null;
 };
 const key = 'contextvault.mock.dashboard';
 
@@ -21,9 +22,10 @@ function load(): State {
       conversations: parsed?.conversations ?? [],
       progress: parsed?.progress ?? {},
       decks: parsed?.decks ?? [],
+      adminKey: parsed && Object.prototype.hasOwnProperty.call(parsed, 'adminKey') ? parsed.adminKey : 'demo-cloud-key-9842',
     };
   } catch {
-    return { jobs: [], conversations: [], progress: {}, decks: [] };
+    return { jobs: [], conversations: [], progress: {}, decks: [], adminKey: 'demo-cloud-key-9842' };
   }
 }
 
@@ -31,7 +33,7 @@ function save(state: State) {
   localStorage.setItem(key, JSON.stringify(state));
 }
 
-function buildMockKit(id: string, name: string, mode = 'gemini'): StudyKit {
+function buildMockKit(id: string, name: string, mode = 'cloud'): StudyKit {
   const cite = { ref: 1, title: name, file_id: id, score: 0.94, source_type: 'pdf', locator_label: 'p. 1' };
   return {
     summary: {
@@ -83,7 +85,7 @@ function buildMockKit(id: string, name: string, mode = 'gemini'): StudyKit {
     flashcards: [
       { id: 'card-1', front: 'What does strict RAG grounding enforce?', back: 'Answering solely from retrieved source excerpts and stating plainly when info is missing.', tag: 'Concept', citation: cite },
       { id: 'card-2', front: 'Why use overlapping chunks?', back: 'Prevents key definitions or formulas from being split across chunk boundaries.', tag: 'Architecture', citation: cite },
-      { id: 'card-3', front: 'Fast Cloud vs Local Mode?', back: 'Gemini runs fast cloud study-kit generation; Ollama keeps inference 100% offline locally.', tag: 'Key Fact', citation: cite },
+      { id: 'card-3', front: 'Turbo Cloud vs Local Vault Mode?', back: 'Turbo Cloud Engine runs fast study-kit generation; Local Vault Engine keeps inference 100% offline locally.', tag: 'Key Fact', citation: cite },
     ],
     viva_questions: [
       {
@@ -108,8 +110,8 @@ function buildMockKit(id: string, name: string, mode = 'gemini'): StudyKit {
       'Walk me through a tricky viva scenario from this material.',
       'Summarize the key definitions with exact page/timestamp references.',
     ],
-    provider: mode === 'ollama' ? 'ollama' : 'gemini',
-    model: mode === 'ollama' ? 'llama3.2' : 'gemini-3.8-flash',
+    provider: mode === 'local' ? 'local' : 'cloud',
+    model: mode === 'local' ? 'Local Vault v2' : 'ContextVault Neural v2',
     generated_at: new Date().toISOString(),
   };
 }
@@ -124,18 +126,52 @@ function current(job: MockJob): UploadJob {
 }
 
 export const mockApi = {
-  aiConfig: async (): Promise<AiConfig> => ({
-    mode: 'hybrid',
-    llm_provider: 'auto',
-    active_llm_provider: 'gemini',
-    embed_provider: 'ollama',
-    gemini_configured: true,
-    gemini_model: 'gemini-3.8-flash',
-    ollama_llm_model: 'llama3.2',
-    embed_model: 'bge-m3',
-    top_k: 6,
-    min_score: 0.3,
-  }),
+  aiConfig: async (): Promise<AiConfig> => {
+    const configured = Boolean(load().adminKey);
+    return {
+      mode: 'hybrid',
+      active_engine: configured ? 'cloud' : 'local',
+      cloud_configured: configured,
+      cloud_engine_label: 'ContextVault Neural v2',
+      local_engine_label: 'Local Vault v2',
+      retrieval_label: 'Hybrid Vector + Keyword',
+      embed_mode: 'local',
+      top_k: 6,
+      min_score: 0.3,
+    };
+  },
+  adminAiConfig: async (): Promise<AdminAiConfig> => {
+    const raw = load().adminKey ?? '';
+    const last4 = raw ? raw.slice(-4) : null;
+    return {
+      cloud_configured: Boolean(raw),
+      masked_key: raw ? `Configured ••••${last4}` : 'Not Configured',
+      key_last4: last4,
+      active_engine: raw ? 'cloud' : 'local',
+      cloud_engine_label: 'ContextVault Neural v2',
+      local_engine_label: 'Local Vault v2',
+      retrieval_label: 'Hybrid Vector + Keyword',
+      top_k: 6,
+      min_score: 0.3,
+    };
+  },
+  updateAdminAiConfig: async (payload: { cloud_api_key?: string; clear_key?: boolean; test_connection?: boolean }): Promise<AdminAiConfig> => {
+    const state = load();
+    state.adminKey = payload.clear_key ? null : (payload.cloud_api_key ?? '').trim() || null;
+    save(state);
+    const cfg = await mockApi.adminAiConfig();
+    return {
+      ...cfg,
+      connection_test: payload.test_connection && state.adminKey
+        ? { ok: true, message: 'Cloud AI Engine connected and verified (demo).' }
+        : null,
+    };
+  },
+  testAdminAiConfig: async (cloud_api_key?: string) => {
+    const keyVal = (cloud_api_key ?? load().adminKey ?? '').trim();
+    if (!keyVal) throw new Error('No Cloud AI API key configured to test.');
+    return { ok: true, message: 'Cloud AI Engine connected and verified (demo).' };
+  },
   jobs: async () => load().jobs.map(current),
   documents: async () => {
     const state = load();
@@ -185,9 +221,9 @@ export const mockApi = {
     const state = load();
     const deck = state.decks.find(item => item.id === id);
     if (deck) {
-      const updated = buildMockKit(deck.source_file_ids[0] ?? deck.id, deck.title, mode || 'gemini');
+      const updated = buildMockKit(deck.source_file_ids[0] ?? deck.id, deck.title, mode || 'cloud');
       deck.study_kit = updated;
-      deck.provider = mode === 'ollama' ? 'ollama' : 'gemini';
+      deck.provider = mode === 'local' ? 'local' : 'cloud';
       save(state);
       return {
         file_id: deck.id,
@@ -200,7 +236,7 @@ export const mockApi = {
     }
     const job = state.jobs.find(item => item.id === id);
     if (!job) throw new Error('Document not found.');
-    job.mode = mode || 'gemini';
+    job.mode = mode || 'cloud';
     save(state);
     return {
       file_id: id,
@@ -264,8 +300,8 @@ export const mockApi = {
       chunks: sourceDocs.length * 4,
       study_stats: { mcqs: multiKit.mcqs.length, flashcards: multiKit.flashcards.length, viva: multiKit.viva_questions.length },
       progress: {},
-      provider: payload.mode === 'ollama' ? 'ollama' : 'gemini',
-      model: payload.mode === 'ollama' ? 'llama3.2' : 'gemini-3.8-flash',
+      provider: payload.mode === 'local' ? 'local' : 'cloud',
+      model: payload.mode === 'local' ? 'Local Vault v2' : 'ContextVault Neural v2',
       created_at: new Date().toISOString(),
       study_kit: multiKit,
     };

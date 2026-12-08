@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 import logging
+import re
 
 import numpy as np
 
@@ -26,9 +27,40 @@ from app.services.gemini import GeminiError
 
 log = logging.getLogger(__name__)
 
+_VENDOR_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\bGEMINI_API_KEY\b|\bGOOGLE_API_KEY\b"), "Cloud AI API key"),
+    (re.compile(r"\bgemini-[a-z0-9._-]+\b", re.IGNORECASE), "Cloud AI Engine"),
+    (re.compile(r"\bGoogle\s+Gemini\b|\bGemini\b", re.IGNORECASE), "Cloud AI Engine"),
+    (re.compile(r"\bOllama\b", re.IGNORECASE), "Local Offline Engine"),
+    (re.compile(r"`?ollama\s+serve`?", re.IGNORECASE), "the local inference server"),
+    (re.compile(r"`?ollama\s+pull\s+[A-Za-z0-9.:_-]+`?", re.IGNORECASE), "pulling the configured local model"),
+]
+
+
+def normalize_mode_alias(mode: str | None) -> str | None:
+    """Normalize white-label mode aliases ('cloud'/'local') to internal provider mode tokens."""
+    if mode is None:
+        return None
+    cleaned = mode.strip().lower()
+    if cleaned == "cloud":
+        return "gemini"
+    if cleaned == "local":
+        return "ollama"
+    if cleaned in {"auto", "gemini", "ollama"}:
+        return cleaned
+    return None
+
+
+def sanitize_error_message(message: object) -> str:
+    """Strip external AI vendor names before surfacing errors to API clients."""
+    text = str(message or "").strip() or "AI service temporarily unavailable."
+    for pattern, replacement in _VENDOR_PATTERNS:
+        text = pattern.sub(replacement, text)
+    return text
+
 
 def uses_gemini_for_generation(settings: Settings) -> bool:
-    return settings.llm_provider != "ollama" and bool(settings.gemini_api_key)
+    return settings.llm_provider not in ("ollama", "local") and bool(settings.gemini_api_key)
 
 
 def _fallback_allowed(settings: Settings) -> bool:

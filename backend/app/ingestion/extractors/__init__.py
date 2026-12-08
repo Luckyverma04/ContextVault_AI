@@ -22,6 +22,8 @@ from app.ingestion.safety import SafetyLimits
 class ExtractionContext:
     settings: Settings
     sha256: str
+    media_checkpoint: dict | None = None
+    save_media_checkpoint: Callable[[dict], None] | None = None
 
 
 Extractor = Callable[..., ExtractionResult]

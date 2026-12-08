@@ -48,6 +48,7 @@ def run_migrations_offline() -> None:
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
         compare_type=True,
+        version_num_length=128,
     )
     with context.begin_transaction():
         context.run_migrations()
@@ -73,6 +74,7 @@ def run_migrations_online() -> None:
                 compare_type=True,
                 include_object=include_object,
                 version_table_schema=version_schema,
+                version_num_length=128,
             )
             with context.begin_transaction():
                 context.run_migrations()

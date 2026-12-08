@@ -44,6 +44,74 @@ def test_default_temperature_is_015():
     assert Settings().llm_temperature == 0.15
 
 
+def test_study_batches_resume_after_provider_failure(monkeypatch):
+    from app.services import study_kit as service
+    chunks = [_chunk(i, f"text {i}") for i in range(32)]
+    document = SimpleNamespace(file_id="doc", name="notes", extra_metadata={})
+    session = SimpleNamespace(scalars=lambda stmt: chunks, commit=lambda: None)
+    calls = []
+    def generate(name, batch, settings, **kwargs):
+        calls.append(batch[0].id)
+        if len(calls) == 4:
+            raise ollama.OllamaError("Cloud AI Engine quota reached")
+        return {"summary": {"overview": str(batch[0].id), "definitions": [], "key_takeaways": [], "highlights": []}, "mcqs": [], "flashcards": [], "viva_questions": []}
+    monkeypatch.setattr(service, "generate_study_kit_from_chunks", generate)
+    with pytest.raises(ollama.OllamaError):
+        service.generate_and_save_study_kit(session, document, Settings())
+    assert document.extra_metadata["study_kit_checkpoint"]["resume_from_segment"] == 24
+    kit = service.generate_and_save_study_kit(session, document, Settings())
+    assert calls == [0, 8, 16, 24, 24]
+    assert kit["summary"]["overview"] == "0\n\n8\n\n16\n\n24"
+    assert "study_kit_checkpoint" not in document.extra_metadata
+
+
+def test_single_chunk_context_overflow_splits_with_overlap(monkeypatch):
+    from app.services import study_kit as service
+    source = _chunk(1, "abcdefghij" * 900)
+    document = SimpleNamespace(file_id="doc", name="notes", extra_metadata={})
+    session = SimpleNamespace(scalars=lambda stmt: [source], commit=lambda: None)
+    seen = []
+
+    def generate(name, batch, settings, **kwargs):
+        text = batch[0].text
+        seen.append(text)
+        if len(text) > 6000:
+            raise ollama.OllamaError("context length exceeded")
+        return {"summary": {"overview": text[:8], "definitions": [], "key_takeaways": [], "highlights": []},
+                "mcqs": [], "flashcards": [], "viva_questions": []}
+
+    monkeypatch.setattr(service, "generate_study_kit_from_chunks", generate)
+    kit = service.generate_and_save_study_kit(session, document, Settings())
+    assert len(seen) >= 3
+    assert seen[0] == source.text
+    assert any(seen[i][-500:] == seen[i + 1][:500] for i in range(1, len(seen) - 1))
+    assert kit["summary"]["overview"]
+
+
+def test_regenerate_force_restart_clears_saved_checkpoint(monkeypatch):
+    from app.api import main as api
+    document = SimpleNamespace(
+        file_id="doc", name="notes", source_type="pdf",
+        owner_id="owner", extra_metadata={
+            "study_kit": {"old": True},
+            "study_kit_checkpoint": {"resume_from_segment": 4},
+            "study_kit_error": "old",
+            "study_kit_status": "failed",
+        },
+    )
+    class User:
+        id = "owner"
+        is_admin = False
+    session = SimpleNamespace(commit=lambda: None)
+    monkeypatch.setattr(api, "_owned_document", lambda *args, **kwargs: document)
+    monkeypatch.setattr(api, "generate_and_save_study_kit", lambda *args, **kwargs: {"summary": {}, "mcqs": [], "flashcards": [], "viva_questions": []})
+    result = api.regenerate_study_kit(
+        "doc", api.StudyKitRegenerateRequest(force_restart=True), User(), session, Settings()
+    )
+    assert "study_kit_checkpoint" not in document.extra_metadata
+    assert result["status"] == "ready"
+
+
 @pytest.mark.parametrize("prefix", ["=", "+", "-", "@"])
 def test_export_csv_neutralizes_formulas_preserves_unicode(prefix):
     import csv, io

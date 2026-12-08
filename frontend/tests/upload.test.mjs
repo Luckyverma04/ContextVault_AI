@@ -1,5 +1,44 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { applyTheme, cancelDismiss, clearDismissTimers, scheduleDismiss } from '../src/utils/workspaceState.ts';
+
+test('theme updates the root and persists both themes', () => {
+  const root = { dataset: {} };
+  const saved = new Map();
+  for (const theme of ['sunrise', 'sunset']) {
+    applyTheme(theme, root, { setItem: (k,v) => saved.set(k,v) });
+    assert.equal(root.dataset.theme, theme);
+    assert.equal(saved.get('contextvault.theme'), theme);
+  }
+});
+
+test('notification dismissal is scheduled at exactly five seconds', () => {
+  let pending;
+  let dismissed = false;
+  scheduleDismiss(() => { dismissed = true; }, (callback, delay) => {
+    assert.equal(delay, 5000); pending = callback; return 1;
+  });
+  assert.equal(dismissed, false);
+  pending();
+  assert.equal(dismissed, true);
+});
+
+test('revoke cancels the pending five-second dismissal and keeps it visible', () => {
+  const pending = new Map();
+  const cleared = [];
+  const id = scheduleDismiss(() => pending.delete(7), (callback) => { pending.set(7, callback); return 7; });
+  cancelDismiss(id, timerId => cleared.push(timerId));
+  assert.deepEqual(cleared, [7]);
+  assert.equal(pending.has(7), true);
+});
+
+test('unmount clears every active dismissal timer without invoking callbacks', () => {
+  const timers = new Map([['a', 11], ['b', 12]]);
+  const cleared = [];
+  clearDismissTimers(timers, id => cleared.push(id));
+  assert.deepEqual(cleared, [11, 12]);
+  assert.equal(timers.size, 0);
+});
 import { assertResumeFile, fingerprintFile, partSize } from '../src/api/upload.ts';
 import { mockApi } from '../src/api/mock.ts';
 import { buildAnkiCsv, buildStudyKitMarkdown } from '../src/utils/exportUtils.ts';
@@ -111,11 +150,11 @@ test('mock subject study decks combine multiple docs, load study kit, and delete
   await mockApi.complete(j2.id);
 
   await assert.rejects(
-    () => mockApi.createStudyDeck({ title: 'Too Few', file_ids: [j1.id], mode: 'gemini' }),
+    () => mockApi.createStudyDeck({ title: 'Too Few', file_ids: [j1.id], mode: 'cloud' }),
     /between 2 and 5/,
   );
 
-  const deck = await mockApi.createStudyDeck({ title: 'Algorithms Final', file_ids: [j1.id, j2.id], mode: 'gemini' });
+  const deck = await mockApi.createStudyDeck({ title: 'Algorithms Final', file_ids: [j1.id, j2.id], mode: 'cloud' });
   assert.ok(deck.id.startsWith('deck-'));
   assert.equal(deck.source_documents.length, 2);
 
@@ -163,4 +202,20 @@ test('export helpers produce complete Markdown and RFC-4180 escaped Anki CSV', (
   assert.match(csv, /"Define ""Deadlock"", briefly"/);
   assert.match(csv, /"Cycle of waiting\nacross threads\n\nSource: \[1\] \(notes\.pdf · p\. 7\)"/);
   assert.match(csv, /,os_review concurrency$/m);
+});
+
+test('mock ai config is white-labeled and admin key manager updates masked key state', async () => {
+  const sysCfg = await mockApi.aiConfig();
+  assert.equal(sysCfg.cloud_engine_label, 'ContextVault Neural v2');
+  assert.equal(sysCfg.local_engine_label, 'Local Vault v2');
+  assert.equal(/gemini|ollama/i.test(JSON.stringify(sysCfg)), false);
+
+  const updated = await mockApi.updateAdminAiConfig({ cloud_api_key: 'sk-test-cloud-4321', test_connection: true });
+  assert.equal(updated.cloud_configured, true);
+  assert.equal(updated.masked_key, 'Configured ••••4321');
+  assert.equal(updated.connection_test?.ok, true);
+
+  const cleared = await mockApi.updateAdminAiConfig({ clear_key: true });
+  assert.equal(cleared.cloud_configured, false);
+  assert.equal(cleared.masked_key, 'Not Configured');
 });
