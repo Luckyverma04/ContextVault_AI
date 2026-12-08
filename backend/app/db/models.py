@@ -507,3 +507,75 @@ class ChunkEmbedding(Base):
     @validates("embedding")
     def _validate_embedding(self, _key: str, value: Any) -> list[float]:
         return validate_embedding(value)
+
+
+class SystemSetting(Base):
+    """Encrypted key-value configuration persisted in PostgreSQL (API keys, model rests, daily limits)."""
+
+    __tablename__ = "system_settings"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    encrypted_value: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    updated_by: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", name="fk_system_settings_updated_by_users", ondelete="SET NULL"), nullable=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now(), onupdate=_utcnow
+    )
+
+
+class DocumentShare(Base):
+    """Granular per-document and per-subject-deck collaborator roles (viewer / editor)."""
+
+    __tablename__ = "document_shares"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    file_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("documents.file_id", name="fk_document_shares_file_id_documents", ondelete="CASCADE"), nullable=False
+    )
+    shared_with_email: Mapped[str] = mapped_column(String(320), nullable=False)
+    role: Mapped[str] = mapped_column(String(16), nullable=False, default="viewer", server_default="viewer")
+    granted_by: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", name="fk_document_shares_granted_by_users", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint("role IN ('viewer', 'editor')", name="ck_document_shares_role"),
+        UniqueConstraint("file_id", "shared_with_email", name="uq_document_shares_file_email"),
+        Index("ix_document_shares_file_id", "file_id"),
+        Index("ix_document_shares_email", "shared_with_email"),
+    )
+
+
+class AiCallTelemetry(Base):
+    """Per-call AI latency, token, fallback, and error-classification telemetry."""
+
+    __tablename__ = "ai_call_telemetry"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    actor_user_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", name="fk_ai_call_telemetry_actor_user_id_users", ondelete="SET NULL"), nullable=True
+    )
+    resource_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    step: Mapped[str] = mapped_column(String(64), nullable=False)
+    engine_tier: Mapped[str] = mapped_column(String(32), nullable=False, default="cloud", server_default="cloud")
+    model_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="ok", server_default="ok")
+    duration_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=sql_text("0"))
+    token_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=sql_text("0"))
+    fallback_used: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=sql_text("false"))
+    error_kind: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint("status IN ('ok', 'error')", name="ck_ai_call_telemetry_status"),
+        CheckConstraint("duration_ms >= 0", name="ck_ai_call_telemetry_duration_nonneg"),
+        CheckConstraint("token_count >= 0", name="ck_ai_call_telemetry_tokens_nonneg"),
+        Index("ix_ai_call_telemetry_created_at", "created_at"),
+        Index("ix_ai_call_telemetry_actor_created_at", "actor_user_id", "created_at"),
+    )

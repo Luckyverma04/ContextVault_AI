@@ -6,22 +6,26 @@ export function AdminKeyModal({
   onLoadConfig,
   onSaveConfig,
   onTestKey,
+  onWakeModels,
   onUpdated,
   close,
 }: {
   onLoadConfig: () => Promise<AdminAiConfig>;
-  onSaveConfig: (payload: { cloud_api_key?: string; clear_key?: boolean; test_connection?: boolean }) => Promise<AdminAiConfig>;
+  onSaveConfig: (payload: { cloud_api_key?: string; clear_key?: boolean; test_connection?: boolean; daily_limit?: number }) => Promise<AdminAiConfig>;
   onTestKey: (cloudApiKey?: string) => Promise<{ ok: boolean; message: string }>;
+  onWakeModels?: () => Promise<{ woken: number; router_status: AdminAiConfig['router_status'] }>;
   onUpdated: () => Promise<void> | void;
   close: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [config, setConfig] = useState<AdminAiConfig | null>(null);
   const [apiKeyInput, setApiKeyInput] = useState('');
+  const [dailyLimitInput, setDailyLimitInput] = useState('20');
   const [showKey, setShowKey] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [waking, setWaking] = useState(false);
   const [statusMessage, setStatusMessage] = useState<{ ok: boolean; text: string } | null>(null);
   const [error, setError] = useState('');
 
@@ -29,7 +33,11 @@ export function AdminKeyModal({
     if (!dialog.current?.open) dialog.current?.showModal();
     let active = true;
     onLoadConfig()
-      .then(cfg => { if (active) setConfig(cfg); })
+      .then(cfg => {
+        if (!active) return;
+        setConfig(cfg);
+        if (typeof cfg.daily_limit === 'number') setDailyLimitInput(String(cfg.daily_limit));
+      })
       .catch(cause => { if (active) setError(cause instanceof Error ? cause.message : 'Unable to load admin AI configuration.'); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
@@ -38,27 +46,45 @@ export function AdminKeyModal({
   async function handleSave(e: FormEvent) {
     e.preventDefault();
     const cleaned = apiKeyInput.trim();
-    if (cleaned.length < 10) {
-      setError('Enter a valid Cloud AI API key (at least 10 characters).');
+    const parsedLimit = Math.max(0, Math.min(10000, Number.parseInt(dailyLimitInput || '0', 10) || 0));
+    if (cleaned && cleaned.length < 10) {
+      setError('Enter a valid Cloud AI API key (at least 10 characters), or leave blank to update only quota settings.');
       return;
     }
     setSaving(true);
     setError('');
     setStatusMessage(null);
     try {
-      const updated = await onSaveConfig({ cloud_api_key: cleaned, test_connection: true });
+      const updated = await onSaveConfig({
+        ...(cleaned ? { cloud_api_key: cleaned, test_connection: true } : {}),
+        daily_limit: parsedLimit,
+      });
       setConfig(updated);
       setApiKeyInput('');
       if (updated.connection_test) {
         setStatusMessage({ ok: updated.connection_test.ok, text: updated.connection_test.message });
       } else {
-        setStatusMessage({ ok: true, text: 'Cloud AI API key saved and hot-reloaded in memory.' });
+        setStatusMessage({ ok: true, text: cleaned ? 'Cloud AI API key encrypted & hot-reloaded.' : 'Daily usage limit updated.' });
       }
       await onUpdated();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Could not update Cloud AI API key.');
+      setError(cause instanceof Error ? cause.message : 'Could not update Cloud AI configuration.');
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function handleWake() {
+    if (!onWakeModels) return;
+    setWaking(true);
+    try {
+      const res = await onWakeModels();
+      setConfig(prev => (prev ? { ...prev, router_status: res.router_status } : prev));
+      setStatusMessage({ ok: true, text: `Woke ${res.woken} resting tier(s). Cascade reset.` });
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Could not wake resting tiers.');
+    } finally {
+      setWaking(false);
     }
   }
 
@@ -167,9 +193,47 @@ export function AdminKeyModal({
                   </button>
                 </div>
                 <span className="mt-1 block text-xs text-slate-400">
-                  Saved securely to backend configuration and hot-reloaded without restarting the server.
+                  Encrypted with AES-256-GCM in PostgreSQL and hot-reloaded without restarting the server.
                 </span>
               </label>
+
+              <label className="block text-sm text-slate-200">
+                Daily Run Limit per Member (24h rolling, 0 = unlimited)
+                <input
+                  type="number"
+                  min={0}
+                  max={10000}
+                  className="field mt-1.5 w-full text-sm"
+                  value={dailyLimitInput}
+                  disabled={saving || testing}
+                  onChange={e => setDailyLimitInput(e.target.value)}
+                />
+              </label>
+
+              {config?.router_status && (
+                <div className="surface-row space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-white">
+                      Flash Cascade ({config.router_status.active_tiers} active · {config.router_status.resting_tiers} resting)
+                    </span>
+                    {onWakeModels && config.router_status.resting_tiers > 0 && (
+                      <button type="button" disabled={waking} onClick={() => void handleWake()} className="nav-button py-1 px-2.5 text-[11px]">
+                        {waking ? 'Waking…' : 'Try All Tiers Now'}
+                      </button>
+                    )}
+                  </div>
+                  <div className="space-y-1">
+                    {config.router_status.cascade.map(tier => (
+                      <div key={tier.tier} className="flex items-center justify-between text-[11px] text-slate-300">
+                        <span>{tier.tier}</span>
+                        <span className={tier.resting ? 'text-amber-200' : 'text-emerald-200'}>
+                          {tier.resting ? `Resting (${tier.resting.kind})` : `Ready · ${tier.calls_today} calls`}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {error && (
                 <p role="alert" className="rounded-xl border border-rose-400/30 bg-rose-500/15 px-3 py-2 text-xs text-rose-200">
@@ -212,8 +276,8 @@ export function AdminKeyModal({
                   )}
                 </div>
 
-                <button type="submit" className="primary text-sm" disabled={saving || testing || apiKeyInput.trim().length < 10}>
-                  {saving ? 'Saving…' : 'Save & Hot-Reload Key'}
+                <button type="submit" className="primary text-sm" disabled={saving || testing || (Boolean(apiKeyInput.trim()) && apiKeyInput.trim().length < 10)}>
+                  {saving ? 'Saving…' : 'Save & Hot-Reload Config'}
                 </button>
               </div>
             </form>

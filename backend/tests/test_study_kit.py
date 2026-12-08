@@ -468,7 +468,7 @@ def test_weak_spot_drill_endpoint_validation_and_audit(monkeypatch):
     locks = []
     session = SimpleNamespace(commit=lambda: commits.append(True))
 
-    def fake_owned(_s, _fid, _u, *, lock=False):
+    def fake_owned(_s, _fid, _u, *, lock=False, **_kw):
         locks.append(lock)
         return doc
 

@@ -11,7 +11,10 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.schema import CreateIndex, CreateTable
 
 from app.db.base import Base
-from app.db.models import AuditEvent, Chunk, ChunkEmbedding, Conversation, Document, Message, SemanticCacheEntry, UploadJob, User
+from app.db.models import (
+    AiCallTelemetry, AuditEvent, Chunk, ChunkEmbedding, Conversation, Document, DocumentShare,
+    Message, SemanticCacheEntry, SystemSetting, UploadJob, User,
+)
 from app.db.vectors import EMBEDDING_DIM, EmbeddingDimensionError, validate_embedding
 from app.ingestion.models import Chunk as IngestChunk
 from app.ingestion.models import FileNode, FileStatus, Locator
@@ -29,7 +32,8 @@ def index_ddl(table, name):
 
 def test_tables_registered():
     assert set(Base.metadata.tables) == {
-        "users", "documents", "chunks", "chunk_embeddings", "conversations", "messages", "audit_events", "upload_jobs", "semantic_cache_entries"
+        "users", "documents", "chunks", "chunk_embeddings", "conversations", "messages", "audit_events",
+        "upload_jobs", "semantic_cache_entries", "system_settings", "document_shares", "ai_call_telemetry",
     }
 
 

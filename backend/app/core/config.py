@@ -63,6 +63,7 @@ class Settings:
     embed_provider: str = "ollama"  # ollama | gemini (fixed per index; never falls back per request)
     llm_temperature: float = 0.15
     llm_max_output_tokens: int = 2048
+    daily_limit: int = 20         # non-admin rolling 24h limit (0 = unlimited)
 
     # Whisper (language=None means auto-detect; task is "transcribe" or "translate")
     whisper_model: str = "medium"
@@ -156,7 +157,8 @@ def get_settings() -> Settings:
     database_url = os.getenv("DATABASE_URL", "").strip() or None
     if storage_backend == "postgres" and not database_url:
         raise ValueError("STORAGE_BACKEND=postgres requires DATABASE_URL to be set (see docs/DATABASE_SETUP.md).")
-    gemini_api_key = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip() or None
+    raw_key = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip() or None
+    gemini_api_key = raw_key or _runtime_cloud_api_key
     llm_provider = _env("LLM_PROVIDER", Settings.llm_provider).strip().lower()
     if llm_provider not in ("auto", "gemini", "ollama"):
         raise ValueError(f"LLM_PROVIDER must be auto, gemini or ollama; got {llm_provider!r}.")
@@ -181,6 +183,7 @@ def get_settings() -> Settings:
         embed_provider=embed_provider,
         llm_temperature=float(_env("LLM_TEMPERATURE", str(Settings.llm_temperature))),
         llm_max_output_tokens=int(_env("LLM_MAX_OUTPUT_TOKENS", str(Settings.llm_max_output_tokens))),
+        daily_limit=max(0, int(_env("DAILY_LIMIT", str(Settings.daily_limit)))),
         ollama_url=_env("OLLAMA_URL", Settings.ollama_url).rstrip("/"),
         embed_model=embed_model,
         llm_model=_env("LLM_MODEL", Settings.llm_model),
@@ -236,6 +239,17 @@ def get_settings() -> Settings:
     )
 
 
+_runtime_cloud_api_key: Optional[str] = None
+
+
+def set_runtime_cloud_api_key(api_key: str | None) -> str | None:
+    """Update the process-wide in-memory fallback API key hydrated from PostgreSQL."""
+    global _runtime_cloud_api_key
+    cleaned = (api_key or "").strip() or None
+    _runtime_cloud_api_key = cleaned
+    return cleaned
+
+
 def masked_api_key(api_key: str | None) -> tuple[str, str | None]:
     """Return a display-safe key status string and last-4 characters."""
     cleaned = (api_key or "").strip()
@@ -245,11 +259,58 @@ def masked_api_key(api_key: str | None) -> tuple[str, str | None]:
     return f"Configured ••••{last4}", last4
 
 
-def persist_cloud_api_key(api_key: str | None, env_path: Path | None = None) -> str | None:
-    """Update the Cloud AI API key in-memory immediately and persist it cleanly to `.env`."""
+def get_db_setting(session, key: str) -> str | None:
+    """Read and decrypt one `SystemSetting` row by key."""
+    from app.db.models import SystemSetting
+    from app.secrets import decrypt
+
+    row = session.get(SystemSetting, key)
+    if row is None or not row.encrypted_value:
+        return None
+    return decrypt(row.encrypted_value) or None
+
+
+def set_db_setting(session, key: str, value: str | None, *, actor_user_id=None) -> None:
+    """Encrypt and upsert (or delete when empty) one `SystemSetting` row."""
+    from app.db.models import SystemSetting
+    from app.secrets import encrypt
+
+    row = session.get(SystemSetting, key)
+    cleaned = (value or "").strip()
+    if not cleaned:
+        if row is not None:
+            session.delete(row)
+        return
+    cipher = encrypt(cleaned) or ""
+    if row is None:
+        session.add(SystemSetting(key=key, encrypted_value=cipher, updated_by=actor_user_id))
+    else:
+        row.encrypted_value = cipher
+        row.updated_by = actor_user_id
+
+
+def sync_runtime_settings_from_db(session) -> None:
+    """Load persisted encrypted Cloud API key from PostgreSQL into memory on startup."""
+    try:
+        stored = get_db_setting(session, "cloud_api_key")
+        if stored:
+            set_runtime_cloud_api_key(stored)
+    except Exception:
+        pass
+
+
+def persist_cloud_api_key(
+    api_key: str | None,
+    env_path: Path | None = None,
+    *,
+    session=None,
+    actor_user_id=None,
+) -> str | None:
+    """Update the Cloud AI API key in-memory, encrypt into DB when available, and sync `.env`."""
     cleaned = (api_key or "").strip() or None
     if cleaned and any(char in cleaned for char in "\r\n\x00"):
         raise ValueError("Cloud AI API key contains invalid control characters.")
+    set_runtime_cloud_api_key(cleaned)
     encoded = "'" + cleaned.replace("\\", "\\\\").replace("'", "\\'") + "'" if cleaned else ""
     if cleaned is None:
         os.environ.pop("GEMINI_API_KEY", None)
@@ -257,25 +318,35 @@ def persist_cloud_api_key(api_key: str | None, env_path: Path | None = None) -> 
     else:
         os.environ["GEMINI_API_KEY"] = cleaned
 
+    if session is not None and hasattr(session, "get") and hasattr(session, "add"):
+        try:
+            set_db_setting(session, "cloud_api_key", cleaned, actor_user_id=actor_user_id)
+        except Exception:
+            pass
+
     target = env_path or (REPO_ROOT / ".env")
-    existing_lines: list[str] = []
-    if target.exists():
-        existing_lines = target.read_text(encoding="utf-8").splitlines()
+    try:
+        existing_lines: list[str] = []
+        if target.exists():
+            existing_lines = target.read_text(encoding="utf-8").splitlines()
 
-    updated_lines: list[str] = []
-    wrote_key = False
-    for line in existing_lines:
-        stripped = line.strip()
-        if stripped.startswith("GEMINI_API_KEY=") or stripped.startswith("GOOGLE_API_KEY="):
-            if stripped.startswith("GEMINI_API_KEY=") and cleaned is not None and not wrote_key:
-                updated_lines.append(f"GEMINI_API_KEY={encoded}")
-                wrote_key = True
-            continue
-        updated_lines.append(line)
+        updated_lines: list[str] = []
+        wrote_key = False
+        for line in existing_lines:
+            stripped = line.strip()
+            if stripped.startswith("GEMINI_API_KEY=") or stripped.startswith("GOOGLE_API_KEY="):
+                if stripped.startswith("GEMINI_API_KEY=") and cleaned is not None and not wrote_key:
+                    updated_lines.append(f"GEMINI_API_KEY={encoded}")
+                    wrote_key = True
+                continue
+            updated_lines.append(line)
 
-    if cleaned is not None and not wrote_key:
-        updated_lines.append(f"GEMINI_API_KEY={encoded}")
+        if cleaned is not None and not wrote_key:
+            updated_lines.append(f"GEMINI_API_KEY={encoded}")
 
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text("\n".join(updated_lines) + ("\n" if updated_lines else ""), encoding="utf-8")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("\n".join(updated_lines) + ("\n" if updated_lines else ""), encoding="utf-8")
+    except OSError:
+        # Read-only container filesystems rely on encrypted DB persistence + runtime memory.
+        pass
     return cleaned

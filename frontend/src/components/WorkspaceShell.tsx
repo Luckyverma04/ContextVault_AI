@@ -1,13 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { applyTheme, cancelDismiss, clearDismissTimers, scheduleDismiss } from '../utils/workspaceState';
+import { completionChime } from '../utils/chime';
 import type { ReactNode } from 'react';
-import type { AiConfig, Profile, StudyDeck, UploadJob } from '../api/client';
+import type { AiConfig, Profile, ServerNotificationItem, StudyDeck, UploadJob, UsageQuotaSummary } from '../api/client';
 
 export const sections = {
   dashboard: { label: 'Dashboard', group: 'Home', icon: 'M4 13h6V4H4v9Zm0 7h6v-5H4v5Zm10 0h6V11h-6v9Zm0-16v5h6V4h-6Z' },
   study: { label: 'Study Studio', group: 'Workspace', icon: 'M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253' },
   vault: { label: 'Documents & uploads', group: 'Workspace', icon: 'M7 3h7l5 5v13H7V3Zm7 0v5h5M10 13h6M10 17h6' },
   chat: { label: 'AI Tutor Chat', group: 'Workspace', icon: 'M4 5h16v11H9l-5 4V5Z' },
+  analytics: { label: 'Telemetry', group: 'Workspace', icon: 'M3 3v18h18M7 16l4-4 4 3 5-6' },
   history: { label: 'History', group: 'Workspace', icon: 'M12 7v5l3 2M4 12a8 8 0 1 0 2.5-5.8M4 4v4h4' },
   settings: { label: 'Settings', group: 'System', icon: 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm7-3-2-.7a5.9 5.9 0 0 0-.5-1.2l1-1.9-1.4-1.4-1.9 1a5.9 5.9 0 0 0-1.2-.5L12 5h-2l-.7 2.3c-.4.1-.8.3-1.2.5l-1.9-1L4.8 8.2l1 1.9c-.2.4-.4.8-.5 1.2L3 12v2l2.3.7c.1.4.3.8.5 1.2l-1 1.9 1.4 1.4 1.9-1c.4.2.8.4 1.2.5L10 21h2l.7-2.3c.4-.1.8-.3 1.2-.5l1.9 1 1.4-1.4-1-1.9c.2-.4.4-.8.5-1.2L19 14v-2Z' },
 } as const;
@@ -57,27 +59,34 @@ export function WorkspaceShell({
   profile,
   jobs,
   studyDecks = [],
+  serverNotifications = [],
+  usageQuota,
   aiConfig,
   demo,
   signOut,
   onOpenCreateDeck,
   onOpenAdminKey,
+  onOpenSearch,
   children,
 }: {
   tab: Section;
   profile: Profile | null;
   jobs: UploadJob[];
   studyDecks?: StudyDeck[];
+  serverNotifications?: ServerNotificationItem[];
+  usageQuota?: UsageQuotaSummary | null;
   aiConfig?: AiConfig | null;
   demo: boolean;
   signOut: () => void;
   onOpenCreateDeck?: () => void;
   onOpenAdminKey?: () => void;
+  onOpenSearch?: () => void;
   children: ReactNode;
 }) {
   const [theme, setTheme] = useState<ThemeMode>(readStoredTheme);
   const [collapsed, setCollapsed] = useState<boolean>(readStoredCollapsed);
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [soundOn, setSoundOn] = useState(() => completionChime.isEnabled());
 
   const [dismissedIds, setDismissedIds] = useState<string[]>([]);
   const [ignoring, setIgnoring] = useState<Record<string, number>>({});
@@ -122,10 +131,26 @@ export function WorkspaceShell({
 
   const rawNotifications = useMemo<NotificationItem[]>(() => {
     const items: NotificationItem[] = [];
+    const seenIds = new Set<string>();
+    for (const notice of serverNotifications) {
+      if (seenIds.has(notice.id)) continue;
+      seenIds.add(notice.id);
+      items.push({
+        id: notice.id,
+        title: notice.title,
+        detail: notice.detail,
+        tone: notice.tone,
+        href: notice.kind === 'upload_ready' ? '#study' : notice.kind.startsWith('limit_') ? '#analytics' : '#vault',
+        badge: notice.badge,
+      });
+    }
     for (const job of jobs.slice(0, 8)) {
       if (['UPLOADING', 'UPLOADED', 'PROCESSING'].includes(job.status)) {
+        const id = `job-active-${job.id}`;
+        if (seenIds.has(id)) continue;
+        seenIds.add(id);
         items.push({
-          id: `job-active-${job.id}`,
+          id,
           title: job.name,
           detail: job.detail || `Processing (${job.progress_pct ?? 0}%)`,
           tone: 'info',
@@ -133,8 +158,11 @@ export function WorkspaceShell({
           badge: `${job.progress_pct ?? 0}%`,
         });
       } else if (job.status === 'READY') {
+        const id = `job-ready-${job.id}`;
+        if (seenIds.has(id)) continue;
+        seenIds.add(id);
         items.push({
-          id: `job-ready-${job.id}`,
+          id,
           title: job.name,
           detail: 'Indexed & Study Kit ready for quiz and viva',
           tone: 'success',
@@ -142,8 +170,11 @@ export function WorkspaceShell({
           badge: 'Ready',
         });
       } else if (job.status === 'FAILED') {
+        const id = `job-fail-${job.id}`;
+        if (seenIds.has(id)) continue;
+        seenIds.add(id);
         items.push({
-          id: `job-fail-${job.id}`,
+          id,
           title: job.name,
           detail: job.error_message || 'Processing failed. Review upload details.',
           tone: 'danger',
@@ -165,7 +196,7 @@ export function WorkspaceShell({
       });
     }
     return items;
-  }, [jobs, aiConfig, isAdmin]);
+  }, [jobs, serverNotifications, aiConfig, isAdmin]);
 
   const notifications = useMemo(
     () => rawNotifications.filter(item => !dismissedIds.includes(item.id)),
@@ -206,6 +237,7 @@ export function WorkspaceShell({
     { key: 'study', group: 'Workspace' },
     { key: 'vault', group: 'Workspace' },
     { key: 'chat', group: 'Workspace' },
+    { key: 'analytics', group: 'Workspace' },
     { key: 'history', group: 'Workspace' },
     { key: 'settings', group: 'System' },
   ];
@@ -339,8 +371,19 @@ export function WorkspaceShell({
           })}
         </div>
 
-        {/* User Profile & Logout Footer */}
-        <div className="border-t border-white/10 p-3">
+        {/* User Profile, Quota Meter & Logout Footer */}
+        <div className="border-t border-white/10 p-3 space-y-2">
+          {!isAdmin && usageQuota && !usageQuota.unlimited && usageQuota.limit > 0 && !collapsed && (
+            <div className="rounded-xl border border-white/10 bg-white/[0.04] px-2.5 py-2 text-[11px]">
+              <div className="flex items-center justify-between font-medium text-slate-200">
+                <span>Daily runs</span>
+                <span>{usageQuota.used ?? 0}/{usageQuota.limit}</span>
+              </div>
+              {usageQuota.next_free && (
+                <p className="mt-0.5 text-[10px] text-slate-400">Next frees at {usageQuota.next_free}</p>
+              )}
+            </div>
+          )}
           <div className={`flex items-center gap-2.5 ${collapsed ? 'md:flex-col' : ''}`}>
             <span className="grid h-8 w-8 shrink-0 place-items-center rounded-full border border-teal-300/30 bg-gradient-to-br from-amber-400/30 to-teal-400/25 text-xs font-bold uppercase text-white">
               {displayName[0]}
@@ -389,6 +432,43 @@ export function WorkspaceShell({
             </div>
 
             <div className="ml-auto flex items-center gap-2">
+              {onOpenSearch && (
+                <button
+                  type="button"
+                  onClick={onOpenSearch}
+                  aria-label="Quick command search (Ctrl+K)"
+                  title="Search documents, decks & pages (Ctrl+K)"
+                  className="nav-button py-1.5 text-xs text-slate-300"
+                >
+                  <Icon size={14} path="M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14ZM20 20l-3.5-3.5" />
+                  <span className="hidden md:inline">Search</span>
+                  <span className="hidden rounded border border-white/15 bg-white/[0.06] px-1.5 py-0.5 text-[10px] font-mono lg:inline">Ctrl+K</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                aria-pressed={soundOn}
+                title={soundOn ? 'Completion chime enabled' : 'Completion chime muted'}
+                onClick={() => {
+                  const next = !soundOn;
+                  completionChime.setEnabled(next);
+                  setSoundOn(next);
+                  if (next) completionChime.play();
+                }}
+                className="nav-button py-1.5 text-xs"
+              >
+                <Icon
+                  size={14}
+                  path={
+                    soundOn
+                      ? 'M11 5 6 9H2v6h4l5 4V5Zm4.5 3.5a5 5 0 0 1 0 7m3-9.5a9 9 0 0 1 0 12'
+                      : 'M11 5 6 9H2v6h4l5 4V5Zm11 4-6 6m0-6 6 6'
+                  }
+                />
+                <span className="sr-only">{soundOn ? 'Mute chime' : 'Unmute chime'}</span>
+              </button>
+
               {aiConfig && (
                 <a
                   href="#settings"

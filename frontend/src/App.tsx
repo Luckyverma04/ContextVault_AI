@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { ApiError, createApi, mockMode } from './api/client';
 import type {
-  AiConfig, AiMode, Conversation, Message, Profile, Source, StudyDeck, StudyKit, StudyProgress, StudyViva, UploadJob, VaultDocument, VivaEvaluation, WeakSpotDrillResponse,
+  AiConfig, AiMode, AnalyticsSummary, Conversation, Message, Profile, ServerNotificationItem, Source, StudyDeck, StudyKit, StudyProgress, StudyViva, UploadJob, UsageQuotaSummary, VaultDocument, VivaEvaluation, WeakSpotDrillResponse,
 } from './api/client';
 import { mockApi } from './api/mock';
 import { assertResumeFile, fingerprintFile, partSize } from './api/upload';
@@ -14,11 +14,15 @@ import { BookFlip } from './components/BookFlip';
 import { EngineSelector } from './components/EngineSelector';
 import { SubjectDeckModal } from './components/SubjectDeckModal';
 import { AdminKeyModal } from './components/AdminKeyModal';
+import { CommandSearchModal } from './components/CommandSearchModal';
+import { AnalyticsPanel } from './components/AnalyticsPanel';
+import { ShareModal } from './components/ShareModal';
 import { StudyWorkspace } from './components/StudyWorkspace';
 import { sanitizeFilename, triggerDownload } from './utils/exportUtils';
+import { clearUserBrowserState, completionChime } from './utils/chime';
 
 const tokenKey = 'contextvault.session';
-const sections = ['dashboard', 'study', 'vault', 'chat', 'history', 'settings'] as const;
+const sections = ['dashboard', 'study', 'vault', 'chat', 'analytics', 'history', 'settings'] as const;
 type Section = typeof sections[number];
 function parseSection(hash: string): Section | undefined {
   const name = hash.replace(/^#\/?/, '').split(/[?/]/)[0].toLowerCase();
@@ -67,6 +71,7 @@ export default function App() {
   const [sessionAttempt, setSessionAttempt] = useState(0);
 
   function signOut(notice = '') {
+    clearUserBrowserState(profile?.email);
     sessionStorage.removeItem(tokenKey);
     setToken('');
     setProfile(null);
@@ -107,7 +112,7 @@ export default function App() {
     }
   }
 
-  if (mockMode || profile) return <Dashboard token={token} profile={profile} signOut={signOut} />;
+  if (mockMode || profile) return <Dashboard key={profile?.id ?? 'demo'} token={token} profile={profile} signOut={signOut} />;
   if (token) return <main className="mx-auto max-w-md px-5 py-24">
     <div className="card space-y-4">
       {!error && <div className="space-y-3">
@@ -167,10 +172,18 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
   const [studyDecks, setStudyDecks] = useState<StudyDeck[]>([]);
   const [deckModalOpen, setDeckModalOpen] = useState(false);
   const [adminKeyOpen, setAdminKeyOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [shareTarget, setShareTarget] = useState<{ id: string; name: string } | null>(null);
+  const [serverNotifications, setServerNotifications] = useState<ServerNotificationItem[]>([]);
+  const [usageQuota, setUsageQuota] = useState<UsageQuotaSummary | null>(null);
+  const [analyticsSummary, setAnalyticsSummary] = useState<AnalyticsSummary | null>(null);
+  const [analyticsDays, setAnalyticsDays] = useState(14);
+  const [analyticsLoading, setAnalyticsLoading] = useState(false);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [aiConfig, setAiConfig] = useState<AiConfig | null>(null);
   const [aiMode, setAiMode] = useState<AiMode>('cloud');
   const isAdmin = Boolean(profile?.role === 'ADMIN' || profile?.is_admin || mockMode);
+  const seenReadyJobsRef = useRef<Set<string> | null>(null);
   const [activeStudyDocId, setActiveStudyDocId] = useState('');
   const [studyKit, setStudyKit] = useState<StudyKit | null>(null);
   const [kitStatus, setKitStatus] = useState('missing');
@@ -232,15 +245,28 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
       const generation = vaultGeneration.current;
       polling = true;
       try {
-        const [nextJobs, nextDocuments, nextDecks] = await Promise.all([
+        const [nextJobs, nextDocuments, nextDecks, nextNotifs] = await Promise.all([
           api.jobs(),
           api.documents(),
           api.listStudyDecks().catch(() => [] as StudyDeck[]),
+          api.notifications().catch(() => null),
         ]);
         if (!stopped && generation === vaultGeneration.current) {
+          const readyIds = nextJobs.filter(j => j.status === 'READY').map(j => `ready:${j.id}`);
+          if (seenReadyJobsRef.current === null) {
+            seenReadyJobsRef.current = new Set(readyIds);
+          } else {
+            const newlyReady = readyIds.filter(k => !seenReadyJobsRef.current!.has(k));
+            readyIds.forEach(k => seenReadyJobsRef.current!.add(k));
+            if (newlyReady.length > 0) completionChime.once(newlyReady);
+          }
           setJobs(nextJobs);
           setDocuments(nextDocuments);
           setStudyDecks(nextDecks);
+          if (nextNotifs) {
+            setServerNotifications(nextNotifs.items ?? []);
+            setUsageQuota(nextNotifs.usage ?? null);
+          }
           setLoadError('');
         }
       } catch (cause) {
@@ -269,6 +295,33 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
       window.clearInterval(timer);
     };
   }, [api]);
+
+  useEffect(() => {
+    const unlock = () => completionChime.unlock();
+    const onKey = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        setSearchOpen(prev => !prev);
+      }
+    };
+    window.addEventListener('pointerdown', unlock, { passive: true });
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (tab !== 'analytics') return;
+    let stopped = false;
+    setAnalyticsLoading(true);
+    api.analyticsSummary(analyticsDays)
+      .then(res => { if (!stopped) setAnalyticsSummary(res); })
+      .catch(cause => { if (!stopped) report(cause); })
+      .finally(() => { if (!stopped) setAnalyticsLoading(false); });
+    return () => { stopped = true; };
+  }, [api, tab, analyticsDays]);
 
   useEffect(() => {
     const allIds = [...documents.map(d => d.id), ...studyDecks.map(d => d.id)];
@@ -340,7 +393,7 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
     goTo('study');
   }
 
-  async function regenerateActiveKit() {
+  async function regenerateActiveKit(forceRestart = false) {
     if (!activeStudyDocId || regeneratingKit) return;
     const docId = activeStudyDocId;
     setRegeneratingKit(true);
@@ -349,7 +402,7 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
     setDrillLoading(false);
     setKitError(null);
     try {
-      const res = await api.regenerateStudyKit(docId, aiMode);
+      const res = await api.regenerateStudyKit(docId, aiMode, forceRestart);
       if (docId !== activeStudyDocRef.current) return;
       setStudyKit(res.study_kit);
       setKitStatus(res.status);
@@ -638,10 +691,13 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
       jobs={jobs}
       studyDecks={studyDecks}
       aiConfig={aiConfig}
+      serverNotifications={serverNotifications}
+      usageQuota={usageQuota}
       demo={mockMode}
       signOut={() => signOut()}
       onOpenCreateDeck={() => setDeckModalOpen(true)}
       onOpenAdminKey={isAdmin ? () => setAdminKeyOpen(true) : undefined}
+      onOpenSearch={() => setSearchOpen(true)}
     >
       {(error || loadError) && (
         <div role="alert" className="card flex items-center justify-between gap-3 border-rose-300/30 bg-rose-500/10 text-rose-200">
@@ -780,6 +836,12 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
           onSelectDoc={setActiveStudyDocId}
           onOpenCreateDeck={() => setDeckModalOpen(true)}
           onDeleteDeck={deckId => void removeDeck(deckId)}
+          onOpenShare={() => {
+            const activeDeck = studyDecks.find(d => d.id === activeStudyDocId);
+            const activeDoc = documents.find(d => d.id === activeStudyDocId);
+            const targetName = activeDeck?.title ?? activeDoc?.name;
+            if (activeStudyDocId && targetName) setShareTarget({ id: activeStudyDocId, name: targetName });
+          }}
           onExportKit={exportActiveKit}
           studyKit={studyKit}
           kitStatus={kitStatus}
@@ -790,7 +852,8 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
           aiMode={aiMode}
           aiConfig={aiConfig}
           onChangeMode={setAiMode}
-          onRegenerate={() => void regenerateActiveKit()}
+          onRegenerate={() => void regenerateActiveKit(false)}
+          onForceRestart={() => void regenerateActiveKit(true)}
           onSaveProgress={update => void persistStudyProgress(update)}
           onEvaluateViva={evaluateVivaItem}
           weakSpotDrill={weakSpotDrill}
@@ -1078,6 +1141,16 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
         </div>
       </div>}
 
+      {tab === 'analytics' && (
+        <AnalyticsPanel
+          summary={analyticsSummary}
+          loading={analyticsLoading}
+          days={analyticsDays}
+          onChangeDays={setAnalyticsDays}
+          onExportCsv={() => api.analyticsCsv(analyticsDays)}
+        />
+      )}
+
       {tab === 'settings' && <section className="space-y-4">
         <div className="card space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1127,8 +1200,29 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
         onLoadConfig={() => api.adminAiConfig()}
         onSaveConfig={payload => api.updateAdminAiConfig(payload)}
         onTestKey={candidate => api.testAdminAiConfig(candidate)}
+        onWakeModels={() => api.wakeModels()}
         onUpdated={refreshAiConfig}
         close={() => setAdminKeyOpen(false)}
+      />
+    )}
+    {searchOpen && (
+      <CommandSearchModal
+        documents={documents}
+        studyDecks={studyDecks}
+        onSelectDoc={id => openStudyDoc(id)}
+        onNavigate={section => goTo(section)}
+        close={() => setSearchOpen(false)}
+      />
+    )}
+    {shareTarget && (
+      <ShareModal
+        resourceId={shareTarget.id}
+        resourceName={shareTarget.name}
+        onLoadShares={id => api.listShares(id)}
+        onUpsertShare={(id, email, role) => api.upsertShare(id, email, role)}
+        onRemoveShare={(id, email) => api.removeShare(id, email)}
+        onSetLinkAccess={(id, role) => api.setLinkAccess(id, role)}
+        close={() => setShareTarget(null)}
       />
     )}
     {deckModalOpen && (

@@ -30,6 +30,9 @@ export type VaultDocument = {
   study_kit_status?: 'ready' | 'generating' | 'failed' | 'pending' | 'missing';
   study_stats?: { mcqs: number; flashcards: number; viva: number };
   study_progress?: StudyProgress;
+  my_role?: 'owner' | 'editor' | 'viewer' | 'admin';
+  access_group?: 'mine' | 'shared';
+  link_access?: 'viewer' | 'editor' | null;
 };
 
 export type Profile = { id: string; email: string; is_admin: boolean; role?: 'ADMIN' | 'MEMBER' };
@@ -48,6 +51,17 @@ export type AiConfig = {
   top_k: number;
   min_score: number;
 };
+export type RouterTierStatus = {
+  tier: string;
+  calls_today: number;
+  resting?: { kind?: string; detail?: string; until_iso?: string; seconds_left?: number } | null;
+};
+export type RouterStatus = {
+  cascade: RouterTierStatus[];
+  active_tiers: number;
+  resting_tiers: number;
+  next_daily_reset_ist: string;
+};
 export type AdminAiConfig = {
   cloud_configured: boolean;
   masked_key: string;
@@ -58,8 +72,55 @@ export type AdminAiConfig = {
   retrieval_label: string;
   top_k: number;
   min_score: number;
+  daily_limit?: number;
+  router_status?: RouterStatus;
   connection_test?: { ok: boolean; message: string } | null;
 };
+export type UsageQuotaSummary = {
+  limit: number;
+  unlimited?: boolean;
+  used?: number;
+  left?: number;
+  next_free_at?: string | null;
+  next_free?: string | null;
+};
+export type ServerNotificationItem = {
+  id: string;
+  kind: string;
+  at: string;
+  tone: 'info' | 'success' | 'danger' | 'warn';
+  title: string;
+  detail: string;
+  badge?: string;
+};
+export type NotificationsFeed = {
+  items: ServerNotificationItem[];
+  usage: UsageQuotaSummary;
+};
+export type AnalyticsSummary = {
+  window_days: number;
+  usage: UsageQuotaSummary;
+  overview: {
+    total_calls: number;
+    ok_calls: number;
+    error_calls: number;
+    success_rate_pct: number;
+    fallback_calls: number;
+    total_tokens: number;
+    p50_latency_ms: number;
+    p90_latency_ms: number;
+    uploads_ready: number;
+    uploads_failed: number;
+    upload_p50_sec: number;
+    upload_p90_sec: number;
+    avg_quiz_pct: number | null;
+  };
+  by_step: Array<{ step: string; calls: number; p50_ms: number; p90_ms: number; tokens: number }>;
+  engine_breakdown: Array<{ engine: string; calls: number }>;
+  upload_timings?: { kept: number; max: number; uploads: Array<{ upload: string; by: string | null; pieces: number; total_mb: number; receive_sec: number; mbps: number | null; errors: number; done: boolean }> } | null;
+};
+export type DocumentShareEntry = { email: string; role: 'viewer' | 'editor'; created_at?: string | null };
+export type DocumentSharesResponse = { file_id: string; link_access?: 'viewer' | 'editor' | null; shares: DocumentShareEntry[] };
 
 export type StudyDefinition = { term: string; definition: string; citation?: Source | null };
 export type StudySummary = {
@@ -156,6 +217,9 @@ export type StudyDeck = {
   model?: string | null;
   created_at?: string | null;
   study_kit?: StudyKit | null;
+  my_role?: 'owner' | 'editor' | 'viewer' | 'admin';
+  access_group?: 'mine' | 'shared';
+  link_access?: 'viewer' | 'editor' | null;
 };
 export type StudyDeckCreateRequest = {
   title: string;
@@ -256,17 +320,33 @@ export function createApi(token = '') {
     me: () => request<Profile>('/me'),
     aiConfig: () => request<AiConfig>('/system/ai-config'),
     adminAiConfig: () => request<AdminAiConfig>('/admin/ai-config'),
-    updateAdminAiConfig: (payload: { cloud_api_key?: string; clear_key?: boolean; test_connection?: boolean }) =>
+    updateAdminAiConfig: (payload: { cloud_api_key?: string; clear_key?: boolean; test_connection?: boolean; daily_limit?: number }) =>
       request<AdminAiConfig>('/admin/ai-config', {
         method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
       }),
     testAdminAiConfig: (cloud_api_key?: string) =>
       post<{ ok: boolean; message: string }>('/admin/ai-config/test', cloud_api_key ? { cloud_api_key } : {}),
+    wakeModels: () => post<{ woken: number; router_status: RouterStatus }>('/admin/models/wake', {}),
+    notifications: () => request<NotificationsFeed>('/notifications'),
+    analyticsSummary: (days = 14) => request<AnalyticsSummary>(`/analytics/summary?days=${days}`),
+    analyticsCsv: async (days = 30) => (await fetchResponse(`/analytics/telemetry.csv?days=${days}`)).blob(),
+    listShares: (id: string) => request<DocumentSharesResponse>(`/documents/${encodeURIComponent(id)}/shares`),
+    upsertShare: (id: string, email: string, role: 'viewer' | 'editor') =>
+      post<{ file_id: string; email: string; role: 'viewer' | 'editor' }>(`/documents/${encodeURIComponent(id)}/shares`, { email, role }),
+    removeShare: (id: string, email: string) =>
+      request<{ removed: string }>(`/documents/${encodeURIComponent(id)}/shares/${encodeURIComponent(email)}`, { method: 'DELETE' }),
+    setLinkAccess: (id: string, role: 'viewer' | 'editor' | null) =>
+      request<{ file_id: string; link_access: 'viewer' | 'editor' | null }>(`/documents/${encodeURIComponent(id)}/link-access`, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ role }),
+      }),
     documents: () => request<VaultDocument[]>('/documents'),
     deleteDocument: (id: string) => request<{ deleted: string }>(`/documents/${encodeURIComponent(id)}`, { method: 'DELETE' }),
     studyKit: (id: string) => request<StudyKitResponse>(`/documents/${encodeURIComponent(id)}/study-kit`),
-    regenerateStudyKit: (id: string, mode?: AiMode) =>
-      post<StudyKitResponse>(`/documents/${encodeURIComponent(id)}/study-kit/regenerate`, mode ? { mode } : {}),
+    regenerateStudyKit: (id: string, mode?: AiMode, forceRestart?: boolean) =>
+      post<StudyKitResponse>(`/documents/${encodeURIComponent(id)}/study-kit/regenerate`, {
+        ...(mode ? { mode } : {}),
+        ...(forceRestart ? { force_restart: true } : {}),
+      }),
     evaluateViva: (id: string, payload: VivaEvaluateRequest) =>
       post<VivaEvaluation>(`/documents/${encodeURIComponent(id)}/viva/evaluate`, payload),
     generateWeakSpotDrill: (id: string, mode?: AiMode) =>

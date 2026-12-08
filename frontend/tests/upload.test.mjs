@@ -52,7 +52,11 @@ test('CSV formulas are neutralized while multiline Unicode is preserved', () => 
   }
 });
 Object.defineProperty(globalThis, 'localStorage', {
-  value: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+  value: {
+    getItem: key => (storage.has(key) ? storage.get(key) : null),
+    setItem: (key, value) => storage.set(key, String(value)),
+    removeItem: key => storage.delete(key),
+  },
 });
 
 test('resume verifies the original bytes and starts at the acknowledged offset', async () => {
@@ -218,4 +222,41 @@ test('mock ai config is white-labeled and admin key manager updates masked key s
   const cleared = await mockApi.updateAdminAiConfig({ clear_key: true });
   assert.equal(cleared.cloud_configured, false);
   assert.equal(cleared.masked_key, 'Not Configured');
+});
+
+test('pre-paint theme script, per-user storage isolation, shares, notifications, analytics, and zero vendor strings', async () => {
+  const fs = await import('node:fs');
+  const html = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  assert.match(html, /contextvault\.theme/);
+  assert.match(html, /dataset\.theme\s*=/);
+  assert.match(html, /document\.documentElement/);
+
+  const { userStorageKey, clearUserBrowserState } = await import('../src/utils/chime.ts');
+  const k1 = userStorageKey('contextvault.recent', 'Alice@Example.com');
+  const k2 = userStorageKey('contextvault.recent', 'Bob@Example.com');
+  assert.notEqual(k1, k2);
+  localStorage.setItem(k1, '["doc-1"]');
+  clearUserBrowserState('Alice@Example.com');
+  assert.equal(localStorage.getItem(k1), null);
+
+  // Sharing RBAC mock API
+  await mockApi.upsertShare('doc-share-1', 'Peer@Example.com', 'editor');
+  await mockApi.setLinkAccess('doc-share-1', 'viewer');
+  const shares = await mockApi.listShares('doc-share-1');
+  assert.equal(shares.link_access, 'viewer');
+  assert.equal(shares.shares.some(s => s.email === 'peer@example.com' && s.role === 'editor'), true);
+
+  // Notifications, analytics summary/CSV, and model wake
+  const feed = await mockApi.notifications();
+  assert.ok(typeof feed.usage.limit === 'number');
+  const summary = await mockApi.analyticsSummary(14);
+  assert.ok(summary.overview.p50_latency_ms > 0);
+  assert.equal(/gemini|ollama/i.test(JSON.stringify(summary)), false);
+  const csvBlob = await mockApi.analyticsCsv(14);
+  const csvHead = await csvBlob.text();
+  assert.match(csvHead, /^Timestamp,Step,Engine,Status/);
+
+  const woke = await mockApi.wakeModels();
+  assert.equal(typeof woke.woken, 'number');
+  assert.equal(/gemini|ollama/i.test(JSON.stringify(woke)), false);
 });

@@ -11,7 +11,16 @@ from app.auth.service import AuthService
 from app.core import config as core_config
 from app.core.config import Settings, masked_api_key, persist_cloud_api_key
 from app.db.models import Document, User
-from app.services import gemini, llm
+from app.services import gemini, llm, model_router
+
+
+@pytest.fixture(autouse=True)
+def _reset_model_router_state():
+    model_router.clear_all()
+    model_router.set_fake_faults(None)
+    yield
+    model_router.clear_all()
+    model_router.set_fake_faults(None)
 
 
 class _FakeResponse:
@@ -87,7 +96,7 @@ def test_503_exhaustion_falls_back_to_flash_and_sanitizes_errors(monkeypatch):
         return _FakeResponse(200, {"candidates": [{"content": {"parts": [{"text": "{\"ok\": true}"}]}}]})
 
     monkeypatch.setattr(gemini.requests, "post", fake_post)
-    s = Settings(gemini_api_key="test-key-1234", gemini_model="gemini-3.8-flash", gemini_fallback_model="gemini-2.5-flash")
+    s = Settings(gemini_api_key="test-key-1234", gemini_model="gemini-3.8-flash", gemini_fallback_model="gemini-3.1-flash-lite")
     parsed = gemini.generate_json("Build quiz JSON", s)
     assert parsed == {"ok": True}
     # 3 primary attempts + 1 successful fallback attempt
@@ -196,7 +205,7 @@ def test_admin_ai_config_persistence_hot_reload_and_whitelabel_system_config(tmp
     monkeypatch.setattr(
         api_main,
         "persist_cloud_api_key",
-        lambda key: orig_persist(key, env_path=env_file),
+        lambda key, **kw: orig_persist(key, env_path=env_file, **kw),
     )
     monkeypatch.setattr(api_main.gemini, "test_connectivity", lambda s: {"ok": True, "message": "Connected ok"})
 
@@ -209,7 +218,7 @@ def test_admin_ai_config_persistence_hot_reload_and_whitelabel_system_config(tmp
     assert masked_api_key(None) == ("Not Configured", None)
     assert masked_api_key("AIzaSySecretKey5678") == ("Configured ••••5678", "5678")
 
-    initial = api_main.get_admin_ai_config(admin, Settings(gemini_api_key=None))
+    initial = api_main.get_admin_ai_config(admin, session, Settings(gemini_api_key=None))
     assert initial["cloud_configured"] is False
     assert initial["masked_key"] == "Not Configured"
 

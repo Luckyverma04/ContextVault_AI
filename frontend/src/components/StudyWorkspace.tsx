@@ -24,6 +24,7 @@ export function StudyWorkspace({
   onSelectDoc,
   onOpenCreateDeck,
   onDeleteDeck,
+  onOpenShare,
   onExportKit,
   studyKit,
   kitStatus,
@@ -35,6 +36,7 @@ export function StudyWorkspace({
   aiConfig,
   onChangeMode,
   onRegenerate,
+  onForceRestart,
   onSaveProgress,
   onEvaluateViva,
   weakSpotDrill,
@@ -55,6 +57,7 @@ export function StudyWorkspace({
   onSelectDoc: (id: string) => void;
   onOpenCreateDeck: () => void;
   onDeleteDeck: (deckId: string) => void;
+  onOpenShare?: () => void;
   onExportKit: (format: 'md' | 'csv') => Promise<void>;
   studyKit: StudyKit | null;
   kitStatus: string;
@@ -66,6 +69,7 @@ export function StudyWorkspace({
   aiConfig: AiConfig | null;
   onChangeMode: (mode: AiMode) => void;
   onRegenerate: () => void;
+  onForceRestart?: () => void;
   onSaveProgress: (update: Partial<StudyProgress> & { quiz_score?: number; quiz_total?: number }) => void;
   onEvaluateViva: (item: StudyViva, userAnswer: string) => Promise<VivaEvaluation>;
   weakSpotDrill: WeakSpotDrillResponse | null;
@@ -88,6 +92,8 @@ export function StudyWorkspace({
   const activeDeck = studyDecks.find(d => d.id === activeDocId) ?? null;
   const activeDoc = documents.find(d => d.id === activeDocId) ?? null;
   const activeTitle = activeDeck?.title ?? activeDoc?.name ?? '';
+  const activeRole = activeDeck?.my_role ?? activeDoc?.my_role ?? 'owner';
+  const isViewerOnly = activeRole === 'viewer';
   const isSubjectDeck = Boolean(activeDeck);
 
   const weakSpotCount =
@@ -175,6 +181,11 @@ export function StudyWorkspace({
                   + Combine Docs into Subject Deck
                 </button>
               )}
+              {isViewerOnly && (
+                <span className="status-badge" data-status="PROCESSING" title="Shared with you as read-only viewer">
+                  👁 Viewer (Read-Only)
+                </span>
+              )}
               {studyKit && (
                 <span className="status-badge" data-status="READY">
                   {studyKit.provider === 'local' ? '🔒 Local Vault' : '⚡ Turbo Cloud'} · {studyKit.mcqs.length} MCQs · {studyKit.flashcards.length} Cards · {studyKit.viva_questions.length} Viva
@@ -236,17 +247,39 @@ export function StudyWorkspace({
               )}
             </div>
 
+            {onOpenShare && (activeDoc || activeDeck) && (activeRole === 'owner' || activeRole === 'admin') && (
+              <button
+                type="button"
+                className="nav-button py-2.5 text-xs font-semibold"
+                onClick={onOpenShare}
+              >
+                Share
+              </button>
+            )}
+
             <button
               type="button"
               className="primary shrink-0"
-              disabled={regenerating || kitLoading || (!activeDoc && !activeDeck)}
+              disabled={isViewerOnly || regenerating || kitLoading || (!activeDoc && !activeDeck)}
               onClick={onRegenerate}
             >
               {regenerating && <span className="h-4 w-4 animate-spin rounded-full border-2 border-slate-950 border-t-transparent" />}
               {regenerating ? 'Generating Kit…' : studyKit ? 'Regenerate Kit' : 'Generate Study Kit'}
             </button>
 
-            {activeDeck && (
+            {onForceRestart && studyKit && !isViewerOnly && (
+              <button
+                type="button"
+                className="nav-button py-2.5 text-xs"
+                disabled={regenerating || kitLoading}
+                title="Clear partial checkpoints and rebuild fresh"
+                onClick={onForceRestart}
+              >
+                Fresh Restart
+              </button>
+            )}
+
+            {activeDeck && (activeRole === 'owner' || activeRole === 'admin') && (
               <button
                 type="button"
                 className="danger-button py-2.5 text-xs"

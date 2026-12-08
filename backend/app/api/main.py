@@ -7,7 +7,7 @@ import dataclasses
 import logging
 import json
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 from queue import Empty, Full, Queue
 from threading import Event, Thread
@@ -16,25 +16,28 @@ import uuid
 from pathlib import Path
 import tempfile
 import shutil
+import time
 from collections.abc import Iterator
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi import UploadFile, File
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.api.auth import build_auth_service, get_current_user, get_db_session, require_admin
 from app.auth.security import AuthenticationError
-from app.core.config import Settings, get_settings, masked_api_key, persist_cloud_api_key
-from app.db.models import User, UploadJob
-from app.db.models import Conversation, Document
+from app.core.config import (
+    Settings, get_db_setting, get_settings, masked_api_key, persist_cloud_api_key,
+    set_db_setting, sync_runtime_settings_from_db,
+)
+from app.db.models import AuditEvent, Conversation, Document, DocumentShare, UploadJob, User
 from app.ingestion.models import FileStatus
 from app.services.answering import answer_question
 from app.services.history import add_message, record_audit
 from app.services.semantic_cache import get_cached_answer, knowledge_fingerprint, put_cached_answer
 from app.db.session import get_engine, get_session_factory
-from app.services import gemini, llm, ollama
+from app.services import gemini, llm, model_router, ollama, sharing, telemetry, usage
 from app.services.study_kit import (
     STUDY_DECK_SOURCE_TYPE,
     evaluate_viva_answer,
@@ -59,11 +62,27 @@ log = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
+    cfg = get_settings()
+    if cfg.storage_backend == "postgres":
+        try:
+            with get_session_factory()() as boot_session:
+                sync_runtime_settings_from_db(boot_session)
+                model_router.load_cooldowns(boot_session)
+        except Exception:
+            log.debug("Startup DB settings/cooldown hydration skipped.", exc_info=True)
     recover_pending_jobs(get_settings())
     yield
 
 
 app = FastAPI(title="ContextVault AI API", lifespan=_lifespan)
+
+
+@app.middleware("http")
+async def _private_cache_control(request: Request, call_next):
+    response = await call_next(request)
+    if "Cache-Control" not in response.headers:
+        response.headers["Cache-Control"] = "private, no-store"
+    return response
 
 
 EngineMode = Literal["auto", "cloud", "local", "gemini", "ollama"]
@@ -78,10 +97,20 @@ class AdminAiConfigUpdateRequest(BaseModel):
     cloud_api_key: str | None = None
     clear_key: bool = False
     test_connection: bool = False
+    daily_limit: int | None = None
 
 
 class AdminAiKeyTestRequest(BaseModel):
     cloud_api_key: str | None = None
+
+
+class DocumentShareRequest(BaseModel):
+    email: str
+    role: Literal["viewer", "editor"] = "viewer"
+
+
+class LinkAccessRequest(BaseModel):
+    role: Literal["viewer", "editor"] | None = None
 
 
 class TokenResponse(BaseModel):
@@ -240,6 +269,30 @@ def list_uploads(
     return [_upload_details(job) for job in session.scalars(jobs)]
 
 
+def _document_to_dashboard_item(doc: Document, *, extra: dict[str, object] | None = None) -> dict[str, object]:
+    item: dict[str, object] = {
+        "id": doc.file_id, "name": doc.name, "status": doc.status, "size_bytes": doc.size_bytes,
+        "chunks": doc.chunk_count, "error_message": doc.error_message,
+    }
+    meta = doc.extra_metadata or {}
+    kit = meta.get("study_kit")
+    if "study_kit_status" in meta or isinstance(kit, dict) or "study_progress" in meta:
+        item["study_kit_status"] = meta.get("study_kit_status") or ("ready" if isinstance(kit, dict) else "pending")
+        if isinstance(kit, dict):
+            item["study_stats"] = {
+                "mcqs": len(kit.get("mcqs") or []),
+                "flashcards": len(kit.get("flashcards") or []),
+                "viva": len(kit.get("viva_questions") or []),
+            }
+        if isinstance(meta.get("study_progress"), dict):
+            item["study_progress"] = meta["study_progress"]
+    if isinstance(meta, dict) and meta.get("link_access"):
+        item["link_access"] = meta["link_access"]
+    if extra:
+        item.update(extra)
+    return item
+
+
 @app.get("/documents")
 def list_documents(
     user: Annotated[User, Depends(get_current_user)],
@@ -247,34 +300,118 @@ def list_documents(
 ) -> list[dict[str, object]]:
     documents = select(Document).where(Document.owner_id == user.id).order_by(Document.ingested_at.desc())
     results: list[dict[str, object]] = []
+    seen_ids: set[str] = set()
     for doc in session.scalars(documents):
         if doc.source_type == STUDY_DECK_SOURCE_TYPE:
             continue
-        item: dict[str, object] = {
-            "id": doc.file_id, "name": doc.name, "status": doc.status, "size_bytes": doc.size_bytes,
-            "chunks": doc.chunk_count, "error_message": doc.error_message,
-        }
-        meta = doc.extra_metadata or {}
-        kit = meta.get("study_kit")
-        if "study_kit_status" in meta or isinstance(kit, dict) or "study_progress" in meta:
-            item["study_kit_status"] = meta.get("study_kit_status") or ("ready" if isinstance(kit, dict) else "pending")
-            if isinstance(kit, dict):
-                item["study_stats"] = {
-                    "mcqs": len(kit.get("mcqs") or []),
-                    "flashcards": len(kit.get("flashcards") or []),
-                    "viva": len(kit.get("viva_questions") or []),
-                }
-            if isinstance(meta.get("study_progress"), dict):
-                item["study_progress"] = meta["study_progress"]
-        results.append(item)
+        seen_ids.add(doc.file_id)
+        results.append(_document_to_dashboard_item(doc))
+
+    for shared_doc, share_role in sharing.list_shared_documents(session, user, study_decks_only=False):
+        if shared_doc.file_id in seen_ids:
+            continue
+        results.append(_document_to_dashboard_item(shared_doc, extra={"my_role": share_role, "access_group": "shared"}))
     return results
 
 
-def _owned_document(session: Session, file_id: str, user: User, *, lock: bool = False) -> Document:
+def _owned_document(
+    session: Session,
+    file_id: str,
+    user: User,
+    *,
+    lock: bool = False,
+    min_role: str = "viewer",
+) -> Document:
     document = session.get(Document, file_id, with_for_update=True) if lock else session.get(Document, file_id)
-    if document is None or (not user.is_admin and document.owner_id != user.id):
+    role, _ = sharing.role_for(session, document, user)
+    if document is None or role is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
+    if not sharing.has_min_role(role, min_role):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"You need {min_role} access for this resource.",
+        )
     return document
+
+
+def _effective_daily_limit(session: Session, settings: Settings) -> int:
+    if hasattr(session, "get"):
+        try:
+            raw = get_db_setting(session, "daily_limit")
+            if raw is not None:
+                return max(0, int(raw))
+        except Exception:
+            pass
+    return max(0, int(getattr(settings, "daily_limit", 20)))
+
+
+def _user_recent_start_timestamps(session: Session, user_id: uuid.UUID, *, days: int = 15) -> list[float]:
+    if not isinstance(session, Session):
+        return []
+    since = datetime.now(timezone.utc) - timedelta(days=days)
+    stmt = (
+        select(AuditEvent.created_at)
+        .where(
+            AuditEvent.actor_user_id == user_id,
+            AuditEvent.action == "usage.start",
+            AuditEvent.created_at >= since,
+        )
+        .order_by(AuditEvent.created_at.asc())
+    )
+    return [ts.timestamp() for ts in session.scalars(stmt) if ts is not None]
+
+
+def _enforce_daily_quota(session: Session, user: User, settings: Settings) -> None:
+    if getattr(user, "is_admin", False) or not isinstance(session, Session):
+        return
+    limit = _effective_daily_limit(session, settings)
+    if limit <= 0:
+        return
+    starts = _user_recent_start_timestamps(session, user.id, days=1)
+    summary = usage.compute_usage(starts, limit, is_admin=False)
+    if not summary.get("unlimited") and summary.get("left", 1) <= 0:
+        clock = summary.get("next_free") or "later today"
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Daily generation limit ({limit} runs / 24h) reached. You can start more runs at {clock}.",
+        )
+
+
+def _record_usage_start(session: Session, user: User, resource_type: str, resource_id: str | None) -> None:
+    if isinstance(session, Session):
+        record_audit(
+            session,
+            actor_user_id=user.id,
+            action="usage.start",
+            resource_type=resource_type,
+            resource_id=resource_id,
+        )
+
+
+def _flush_telemetry_events(
+    session: Session,
+    *,
+    user: User | None,
+    resource_id: str | None,
+    events: list[dict],
+    settings: Settings,
+) -> None:
+    actor_id = getattr(user, "id", None) if user is not None else None
+    for ev in events:
+        model_name = str(ev.get("model_name") or settings.gemini_model)
+        telemetry.log_ai_telemetry(
+            session,
+            actor_user_id=actor_id,
+            resource_id=resource_id,
+            step=str(ev.get("step") or "generate"),
+            engine_tier="local" if "ollama" in model_name.lower() else "cloud",
+            model_name=model_name,
+            status=str(ev.get("status") or "ok"),
+            duration_ms=int(ev.get("duration_ms") or 0),
+            token_count=int(ev.get("token_count") or 0),
+            fallback_used=model_name != settings.gemini_model,
+            error_kind=ev.get("error_kind"),
+        )
 
 
 def _public_kit(kit: object) -> dict[str, object] | None:
@@ -316,7 +453,8 @@ def regenerate_study_kit(
     session: Annotated[Session, Depends(get_db_session)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> dict[str, object]:
-    document = _owned_document(session, file_id, user, lock=True)
+    document = _owned_document(session, file_id, user, lock=True, min_role="editor")
+    _enforce_daily_quota(session, user, settings)
     gen_settings = _resolve_gen_settings(settings, payload.mode)
     if payload.force_restart:
         reset_meta = dict(document.extra_metadata or {})
@@ -324,35 +462,45 @@ def regenerate_study_kit(
             reset_meta.pop(key, None)
         document.extra_metadata = reset_meta
         session.commit()
+    telemetry_events: list[dict] = []
     try:
-        if document.source_type == STUDY_DECK_SOURCE_TYPE:
-            from app.db.models import Chunk
+        with gemini.telemetry_context("study_kit", telemetry_events.append):
+            if document.source_type == STUDY_DECK_SOURCE_TYPE:
+                from app.db.models import Chunk
 
-            meta = document.extra_metadata or {}
-            source_ids = [str(fid) for fid in (meta.get("deck_source_file_ids") or []) if str(fid).strip()]
-            source_docs = [
-                doc for fid in source_ids
-                if (doc := session.get(Document, fid)) is not None and (user.is_admin or doc.owner_id == user.id)
-            ]
-            chunks_by_doc = [
-                (
-                    doc.name,
-                    list(session.scalars(select(Chunk).where(Chunk.file_id == doc.file_id).order_by(Chunk.id))),
-                )
-                for doc in source_docs
-            ]
-            kit = generate_multi_doc_study_kit(document.name, source_docs, chunks_by_doc, gen_settings)
-            updated_meta = dict(meta)
-            updated_meta["study_kit"] = kit
-            updated_meta["study_kit_status"] = "ready"
-            updated_meta.pop("study_kit_error", None)
-            document.extra_metadata = updated_meta
-            session.commit()
-        else:
-            kit = generate_and_save_study_kit(session, document, gen_settings)
+                meta = document.extra_metadata or {}
+                source_ids = [str(fid) for fid in (meta.get("deck_source_file_ids") or []) if str(fid).strip()]
+                source_docs = [
+                    doc for fid in source_ids
+                    if (doc := session.get(Document, fid)) is not None and sharing.role_for(session, doc, user)[0] is not None
+                ]
+                chunks_by_doc = [
+                    (
+                        doc.name,
+                        list(session.scalars(select(Chunk).where(Chunk.file_id == doc.file_id).order_by(Chunk.id))),
+                    )
+                    for doc in source_docs
+                ]
+                kit = generate_multi_doc_study_kit(document.name, source_docs, chunks_by_doc, gen_settings)
+                updated_meta = dict(meta)
+                updated_meta["study_kit"] = kit
+                updated_meta["study_kit_status"] = "ready"
+                updated_meta.pop("study_kit_error", None)
+                document.extra_metadata = updated_meta
+                _record_usage_start(session, user, "study_deck", document.file_id)
+                _flush_telemetry_events(session, user=user, resource_id=document.file_id, events=telemetry_events, settings=gen_settings)
+                session.commit()
+            else:
+                kit = generate_and_save_study_kit(session, document, gen_settings)
+                _record_usage_start(session, user, "document", document.file_id)
+                _flush_telemetry_events(session, user=user, resource_id=document.file_id, events=telemetry_events, settings=gen_settings)
+                session.commit()
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from None
     except (OllamaError, GeminiError) as exc:
+        _flush_telemetry_events(session, user=user, resource_id=document.file_id, events=telemetry_events, settings=gen_settings)
+        if isinstance(session, Session):
+            session.commit()
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=llm.sanitize_error_message(exc)) from None
     meta = document.extra_metadata or {}
     return {
@@ -377,7 +525,7 @@ def update_study_progress(
             raise HTTPException(status_code=422, detail="quiz_score and a positive quiz_total must be provided together.")
         if payload.quiz_score < 0 or payload.quiz_score > payload.quiz_total:
             raise HTTPException(status_code=422, detail="quiz_score must be between 0 and quiz_total.")
-    document = _owned_document(session, file_id, user, lock=True)
+    document = _owned_document(session, file_id, user, lock=True, min_role="editor")
     meta = dict(document.extra_metadata or {})
     progress = dict(meta["study_progress"]) if isinstance(meta.get("study_progress"), dict) else {}
     if payload.quiz_score is not None and payload.quiz_total:
@@ -439,21 +587,30 @@ def evaluate_viva(
             detail="Question, model answer, and your answer must each be 12,000 characters or less.",
         )
 
-    document = _owned_document(session, file_id, user, lock=True)
-    eval_settings = _resolve_gen_settings(settings, payload.mode)
-
+    document = _owned_document(session, file_id, user, lock=True, min_role="editor")
+    _enforce_daily_quota(session, user, settings)
+    gen_settings = _resolve_gen_settings(settings, payload.mode)
+    telemetry_events: list[dict] = []
     try:
-        evaluation = evaluate_viva_answer(
-            session,
-            document,
-            question=question,
-            model_answer=model_answer,
-            user_answer=user_answer,
-            citations=payload.citations,
-            settings=eval_settings,
-        )
+        with gemini.telemetry_context("multi_deck", telemetry_events.append):
+            pass
+    except Exception:
+        pass
+    try:
+        with gemini.telemetry_context("viva_eval", telemetry_events.append):
+            evaluation = evaluate_viva_answer(
+                session,
+                document,
+                question=question,
+                model_answer=model_answer,
+                user_answer=user_answer,
+                citations=payload.citations,
+                settings=gen_settings,
+            )
     except (OllamaError, GeminiError) as exc:
+        _flush_telemetry_events(session, user=user, resource_id=getattr(document, "file_id", file_id), events=telemetry_events, settings=gen_settings)
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=llm.sanitize_error_message(exc)) from None
+    _flush_telemetry_events(session, user=user, resource_id=getattr(document, "file_id", file_id), events=telemetry_events, settings=gen_settings)
 
     meta = dict(document.extra_metadata or {})
     progress = dict(meta.get("study_progress") or {})
@@ -486,14 +643,19 @@ def weak_spot_drill(
     settings: Annotated[Settings, Depends(get_settings)],
     payload: WeakSpotDrillRequest | None = None,
 ) -> dict[str, object]:
-    document = _owned_document(session, file_id, user, lock=True)
+    document = _owned_document(session, file_id, user, lock=True, min_role="editor")
+    _enforce_daily_quota(session, user, settings)
     mode = payload.mode if payload is not None else None
     gen_settings = _resolve_gen_settings(settings, mode)
+    telemetry_events: list[dict] = []
 
     try:
-        drill = generate_weak_spot_drill(session, document, gen_settings)
+        with gemini.telemetry_context("weak_spot_drill", telemetry_events.append):
+            drill = generate_weak_spot_drill(session, document, gen_settings)
     except (OllamaError, GeminiError) as exc:
+        _flush_telemetry_events(session, user=user, resource_id=getattr(document, "file_id", file_id), events=telemetry_events, settings=gen_settings)
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=llm.sanitize_error_message(exc)) from None
+    _flush_telemetry_events(session, user=user, resource_id=getattr(document, "file_id", file_id), events=telemetry_events, settings=gen_settings)
 
     record_audit(
         session,
@@ -559,12 +721,13 @@ def create_study_deck(
     if not 2 <= len(unique_ids) <= 5:
         raise HTTPException(status_code=422, detail="Select between 2 and 5 documents to combine into a Subject Study Deck.")
 
+    _enforce_daily_quota(session, user, settings)
     gen_settings = _resolve_gen_settings(settings, payload.mode)
 
     source_docs: list[Document] = []
     for fid in unique_ids:
         doc = session.get(Document, fid)
-        if doc is None or doc.source_type == STUDY_DECK_SOURCE_TYPE or doc.owner_id != user.id:
+        if doc is None or doc.source_type == STUDY_DECK_SOURCE_TYPE or sharing.role_for(session, doc, user)[0] is None:
             raise HTTPException(status_code=404, detail=f"Document '{fid}' was not found.")
         if doc.status != FileStatus.INDEXED.value:
             raise HTTPException(status_code=422, detail=f"Document '{doc.name}' is not finished indexing yet.")
@@ -577,11 +740,14 @@ def create_study_deck(
         )
         for doc in source_docs
     ]
+    telemetry_events: list[dict] = []
     try:
-        kit = generate_multi_doc_study_kit(title, source_docs, chunks_by_doc, gen_settings)
+        with gemini.telemetry_context("multi_deck", telemetry_events.append):
+            kit = generate_multi_doc_study_kit(title, source_docs, chunks_by_doc, gen_settings)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
     except (OllamaError, GeminiError) as exc:
+        _flush_telemetry_events(session, user=user, resource_id=None, events=telemetry_events, settings=gen_settings)
         raise HTTPException(status_code=503, detail=llm.sanitize_error_message(exc)) from None
 
     deck_id = f"deck-{uuid.uuid4().hex[:24]}"
@@ -609,6 +775,8 @@ def create_study_deck(
         },
     )
     session.add(deck)
+    _flush_telemetry_events(session, user=user, resource_id=deck_id, events=telemetry_events, settings=gen_settings)
+    _record_usage_start(session, user, "study_deck", deck_id)
     record_audit(
         session,
         actor_user_id=user.id,
@@ -631,7 +799,23 @@ def list_study_decks(
         .where(Document.owner_id == user.id, Document.source_type == STUDY_DECK_SOURCE_TYPE)
         .order_by(Document.created_at.desc())
     )
-    return [_deck_payload(deck, include_kit=False, session=session) for deck in session.scalars(stmt)]
+    items: list[dict[str, object]] = []
+    seen_ids: set[str] = set()
+    for deck in session.scalars(stmt):
+        seen_ids.add(deck.file_id)
+        payload = _deck_payload(deck, include_kit=False, session=session)
+        payload["my_role"] = "owner"
+        payload["access_group"] = "mine"
+        items.append(payload)
+
+    for shared_deck, share_role in sharing.list_shared_documents(session, user, study_decks_only=True):
+        if shared_deck.file_id in seen_ids:
+            continue
+        payload = _deck_payload(shared_deck, include_kit=False, session=session)
+        payload["my_role"] = share_role
+        payload["access_group"] = "shared"
+        items.append(payload)
+    return items
 
 
 @app.get("/study-decks/{deck_id}")
@@ -640,10 +824,12 @@ def get_study_deck(
     user: Annotated[User, Depends(get_current_user)],
     session: Annotated[Session, Depends(get_db_session)],
 ) -> dict[str, object]:
-    deck = _owned_document(session, deck_id, user)
+    deck = _owned_document(session, deck_id, user, min_role="viewer")
     if deck.source_type != STUDY_DECK_SOURCE_TYPE:
         raise HTTPException(status_code=404, detail="Study deck not found.")
-    return _deck_payload(deck, include_kit=True, session=session)
+    payload = _deck_payload(deck, include_kit=True, session=session)
+    payload["my_role"] = sharing.role_for(session, deck, user)[0] or "viewer"
+    return payload
 
 
 @app.delete("/study-decks/{deck_id}")
@@ -652,7 +838,7 @@ def delete_study_deck(
     user: Annotated[User, Depends(get_current_user)],
     session: Annotated[Session, Depends(get_db_session)],
 ) -> dict[str, str]:
-    deck = _owned_document(session, deck_id, user)
+    deck = _owned_document(session, deck_id, user, min_role="owner")
     if deck.source_type != STUDY_DECK_SOURCE_TYPE:
         raise HTTPException(status_code=404, detail="Study deck not found.")
     session.delete(deck)
@@ -665,6 +851,97 @@ def delete_study_deck(
     )
     session.commit()
     return {"deleted": deck_id}
+
+
+@app.get("/documents/{file_id}/shares")
+def list_document_shares(
+    file_id: str,
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+) -> dict[str, object]:
+    doc = _owned_document(session, file_id, user, min_role="owner")
+    shares = list(session.scalars(select(DocumentShare).where(DocumentShare.file_id == doc.file_id).order_by(DocumentShare.created_at.asc())))
+    return {
+        "file_id": doc.file_id,
+        "link_access": sharing.link_role_of(doc),
+        "shares": [
+            {"email": row.shared_with_email, "role": row.role, "created_at": row.created_at.isoformat() if row.created_at else None}
+            for row in shares
+        ],
+    }
+
+
+@app.post("/documents/{file_id}/shares")
+def upsert_document_share(
+    file_id: str,
+    payload: DocumentShareRequest,
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+) -> dict[str, object]:
+    doc = _owned_document(session, file_id, user, min_role="owner")
+    email = payload.email.strip().lower()
+    if not email or "@" not in email or "." not in email.split("@", 1)[-1]:
+        raise HTTPException(status_code=422, detail="Enter a valid collaborator email address.")
+    existing = session.execute(
+        select(DocumentShare).where(
+            DocumentShare.file_id == doc.file_id,
+            func.lower(DocumentShare.shared_with_email) == email,
+        )
+    ).scalar_one_or_none()
+    if existing is None:
+        session.add(DocumentShare(file_id=doc.file_id, shared_with_email=email, role=payload.role, granted_by=user.id))
+    else:
+        existing.role = payload.role
+        existing.granted_by = user.id
+    record_audit(
+        session,
+        actor_user_id=user.id,
+        action="document.shared",
+        resource_type=doc.source_type or "document",
+        resource_id=doc.file_id,
+        metadata={"role": payload.role},
+    )
+    session.commit()
+    return {"file_id": doc.file_id, "email": email, "role": payload.role}
+
+
+@app.delete("/documents/{file_id}/shares/{email}")
+def remove_document_share(
+    file_id: str,
+    email: str,
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+) -> dict[str, str]:
+    doc = _owned_document(session, file_id, user, min_role="owner")
+    cleaned = email.strip().lower()
+    row = session.execute(
+        select(DocumentShare).where(
+            DocumentShare.file_id == doc.file_id,
+            func.lower(DocumentShare.shared_with_email) == cleaned,
+        )
+    ).scalar_one_or_none()
+    if row is not None:
+        session.delete(row)
+        session.commit()
+    return {"removed": cleaned}
+
+
+@app.put("/documents/{file_id}/link-access")
+def update_link_access(
+    file_id: str,
+    payload: LinkAccessRequest,
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+) -> dict[str, object]:
+    doc = _owned_document(session, file_id, user, lock=True, min_role="owner")
+    meta = dict(doc.extra_metadata or {})
+    if payload.role is None:
+        meta.pop("link_access", None)
+    else:
+        meta["link_access"] = payload.role
+    doc.extra_metadata = meta
+    session.commit()
+    return {"file_id": doc.file_id, "link_access": meta.get("link_access")}
 
 
 @app.get("/documents/{file_id}/study-kit/export")
@@ -827,6 +1104,7 @@ def upload_chunk(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Upload job not found.")
     if job.status != "UPLOADING" or part_number != len(job.multipart_parts or []) + 1 or offset != job.bytes_received:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Chunk offset does not match the upload checkpoint.")
+    t0 = time.monotonic()
     body = chunk.file.read(job.size_bytes - job.bytes_received + 1)
     if not body or job.bytes_received + len(body) > job.size_bytes:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Chunk exceeds the declared upload size.")
@@ -834,9 +1112,19 @@ def upload_chunk(
         multipart = type("Multipart", (), {"upload_id": job.multipart_upload_id, "object_key": job.object_key})()
         etag = create_object_store(settings).upload_part(multipart, part_number, body)  # type: ignore[arg-type]
     except ObjectStoreError as exc:
+        telemetry.record_upload_piece(
+            upload_id=job.id, actor_email=getattr(user, "email", None), offset=offset,
+            bytes_count=len(body), size_bytes=job.size_bytes, duration_ms=(time.monotonic() - t0) * 1000, status_code=503,
+        )
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from None
+    prev_offset = offset
     job.bytes_received += len(body)
     job.multipart_parts = [*(job.multipart_parts or []), {"part_number": part_number, "etag": etag}]
+    telemetry.record_upload_piece(
+        upload_id=job.id, actor_email=getattr(user, "email", None), offset=prev_offset,
+        bytes_count=len(body), size_bytes=job.size_bytes, duration_ms=(time.monotonic() - t0) * 1000,
+        done=(job.bytes_received == job.size_bytes), status_code=200,
+    )
     session.commit()
     return _upload_details(job)
 
@@ -856,6 +1144,7 @@ def complete_upload(
         return _upload_details(job)
     if job.bytes_received != job.size_bytes or not job.multipart_upload_id:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Upload is incomplete.")
+    _enforce_daily_quota(session, user, settings)
     resolved_mode = llm.normalize_mode_alias(mode) or "auto"
     if resolved_mode == "gemini" and not settings.gemini_api_key:
         raise HTTPException(
@@ -870,6 +1159,7 @@ def complete_upload(
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Could not finalize upload.") from exc
     job.status = "UPLOADED"
     job.engine_mode = resolved_mode
+    _record_usage_start(session, user, "upload", str(job.id))
     session.commit()
     enqueue_upload(job.id, settings, engine_mode=job.engine_mode)
     return {"id": str(job.id), "status": job.status, "message": "Uploaded; processing continues in background."}
@@ -1044,10 +1334,11 @@ def admin_me(user: Annotated[User, Depends(require_admin)]) -> dict[str, object]
     return {"id": str(user.id), "email": user.email, "is_admin": user.is_admin, "role": "ADMIN"}
 
 
-def _admin_ai_config_payload(settings: Settings) -> dict[str, object]:
+def _admin_ai_config_payload(settings: Settings, session: Session | None = None) -> dict[str, object]:
     cloud_configured = bool(settings.gemini_api_key)
     masked_key, key_last4 = masked_api_key(settings.gemini_api_key)
     active_engine = "cloud" if llm.uses_gemini_for_generation(settings) else "local"
+    limit = _effective_daily_limit(session, settings) if session is not None else settings.daily_limit
     return {
         "cloud_configured": cloud_configured,
         "masked_key": masked_key,
@@ -1058,15 +1349,18 @@ def _admin_ai_config_payload(settings: Settings) -> dict[str, object]:
         "retrieval_label": "Hybrid Vector + Keyword",
         "top_k": settings.top_k,
         "min_score": settings.min_score,
+        "daily_limit": limit,
+        "router_status": model_router.router_status(settings),
     }
 
 
 @app.get("/admin/ai-config")
 def get_admin_ai_config(
     _admin: Annotated[User, Depends(require_admin)],
+    session: Annotated[Session, Depends(get_db_session)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> dict[str, object]:
-    return _admin_ai_config_payload(settings)
+    return _admin_ai_config_payload(settings, session)
 
 
 @app.put("/admin/ai-config")
@@ -1076,18 +1370,35 @@ def update_admin_ai_config(
     session: Annotated[Session, Depends(get_db_session)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> dict[str, object]:
+    updated_key = settings.gemini_api_key
     if payload.clear_key:
-        updated_key = persist_cloud_api_key(None)
-    else:
-        raw_key = (payload.cloud_api_key or "").strip()
+        updated_key = persist_cloud_api_key(None, session=session, actor_user_id=admin.id)
+        model_router.clear_all(session=session)
+    elif payload.cloud_api_key is not None:
+        raw_key = payload.cloud_api_key.strip()
         if not raw_key or len(raw_key) < 10 or any(char in raw_key for char in "\r\n\x00"):
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="Enter a valid Cloud AI API key (at least 10 characters), or choose clear_key.",
             )
-        updated_key = persist_cloud_api_key(raw_key)
+        updated_key = persist_cloud_api_key(raw_key, session=session, actor_user_id=admin.id)
+        model_router.clear_all(session=session)
+    elif payload.daily_limit is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Provide a Cloud AI API key, clear_key, or daily_limit update.",
+        )
 
-    next_settings = dataclasses.replace(settings, gemini_api_key=updated_key)
+    if payload.daily_limit is not None:
+        if payload.daily_limit < 0 or payload.daily_limit > 10000:
+            raise HTTPException(status_code=422, detail="daily_limit must be between 0 and 10000.")
+        set_db_setting(session, "daily_limit", str(payload.daily_limit), actor_user_id=admin.id)
+
+    next_settings = dataclasses.replace(
+        settings,
+        gemini_api_key=updated_key,
+        daily_limit=payload.daily_limit if payload.daily_limit is not None else settings.daily_limit,
+    )
     connection_test: dict[str, object] | None = None
     if payload.test_connection and updated_key:
         try:
@@ -1103,7 +1414,99 @@ def update_admin_ai_config(
         metadata={"cloud_configured": bool(updated_key), "tested": bool(payload.test_connection)},
     )
     session.commit()
-    return {**_admin_ai_config_payload(next_settings), "connection_test": connection_test}
+    return {**_admin_ai_config_payload(next_settings, session), "connection_test": connection_test}
+
+
+@app.post("/admin/models/wake")
+def wake_resting_models(
+    _admin: Annotated[User, Depends(require_admin)],
+    session: Annotated[Session, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, object]:
+    woken = model_router.clear_all(session=session)
+    if isinstance(session, Session):
+        session.commit()
+    return {"woken": woken, "router_status": model_router.router_status(settings)}
+
+
+@app.get("/notifications")
+@app.get("/api/notifications", include_in_schema=False)
+def list_notifications(
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, object]:
+    limit = _effective_daily_limit(session, settings)
+    starts = _user_recent_start_timestamps(session, user.id, days=15)
+    user_usage = usage.compute_usage(starts, limit, is_admin=user.is_admin)
+    notices = usage.limit_notices(starts, limit, is_admin=user.is_admin)
+
+    items: list[dict[str, object]] = list(notices)
+    if isinstance(session, Session):
+        for job in session.scalars(select(UploadJob).where(UploadJob.owner_id == user.id).order_by(UploadJob.updated_at.desc()).limit(10)):
+            if job.status in {"UPLOADING", "UPLOADED", "PROCESSING"}:
+                items.append({
+                    "id": f"job-active-{job.id}",
+                    "kind": "upload_active",
+                    "at": job.updated_at.isoformat() if job.updated_at else "",
+                    "tone": "info",
+                    "title": job.original_name,
+                    "detail": f"Processing ({job.status.lower()})",
+                    "badge": job.status.title(),
+                })
+            elif job.status == "READY":
+                items.append({
+                    "id": f"job-ready-{job.id}",
+                    "kind": "upload_ready",
+                    "at": (job.completed_at or job.updated_at).isoformat() if (job.completed_at or job.updated_at) else "",
+                    "tone": "success",
+                    "title": job.original_name,
+                    "detail": "Indexed & Study Kit ready",
+                    "badge": "Ready",
+                })
+            elif job.status == "FAILED":
+                items.append({
+                    "id": f"job-fail-{job.id}",
+                    "kind": "upload_failed",
+                    "at": job.updated_at.isoformat() if job.updated_at else "",
+                    "tone": "danger",
+                    "title": job.original_name,
+                    "detail": llm.sanitize_error_message(job.error_message or "Processing failed"),
+                    "badge": "Failed",
+                })
+    items.sort(key=lambda x: str(x.get("at") or ""), reverse=True)
+    return {"items": items[:30], "usage": user_usage}
+
+
+@app.get("/analytics/summary")
+def analytics_summary(
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    days: Annotated[int, Query(ge=1, le=90)] = 14,
+) -> dict[str, object]:
+    report = telemetry.build_analytics_summary(session, actor_user_id=user.id, is_admin=user.is_admin, days=days)
+    limit = _effective_daily_limit(session, settings)
+    starts = _user_recent_start_timestamps(session, user.id, days=1)
+    report["usage"] = usage.compute_usage(starts, limit, is_admin=user.is_admin)
+    return report
+
+
+@app.get("/analytics/telemetry.csv")
+def analytics_csv(
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+    days: Annotated[int, Query(ge=1, le=90)] = 30,
+) -> Response:
+    csv_body = "\ufeff" + telemetry.export_telemetry_csv(session, actor_user_id=user.id, is_admin=user.is_admin, days=days)
+    return Response(
+        content=csv_body,
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": 'attachment; filename="contextvault-telemetry.csv"',
+            "Cache-Control": "private, no-store",
+        },
+    )
 
 
 @app.post("/admin/ai-config/test")
@@ -1400,7 +1803,7 @@ def _ask(conversation_id, payload, user, session, settings, *, generate=llm.gene
             effective_source = source_filter
             if source_filter and source_filter.startswith("deck-"):
                 deck_doc = session.get(Document, source_filter)
-                if deck_doc is None or (not user.is_admin and deck_doc.owner_id != user.id):
+                if deck_doc is None or sharing.role_for(session, deck_doc, user)[0] is None:
                     raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Study deck not found.")
                 deck_meta = deck_doc.extra_metadata if isinstance(deck_doc.extra_metadata, dict) else {}
                 deck_file_ids = {str(fid) for fid in (deck_meta.get("deck_source_file_ids") or []) if str(fid).strip()}
@@ -1433,15 +1836,18 @@ def _ask(conversation_id, payload, user, session, settings, *, generate=llm.gene
 
                 index = _DeckScopedIndex()
             answer_kwargs = {"history": history} if history else {}
-            if use_cache:
-                result = answer_question(
-                    question, index, settings,
-                    embed_query_fn=lambda _question, _settings: query_vector,
-                    generate_fn=generate,
-                    **answer_kwargs,
-                )
-            else:
-                result = answer_question(question, index, settings, generate_fn=generate, **answer_kwargs)
+            ask_telemetry: list[dict] = []
+            with gemini.telemetry_context("ask", ask_telemetry.append):
+                if use_cache:
+                    result = answer_question(
+                        question, index, settings,
+                        embed_query_fn=lambda _question, _settings: query_vector,
+                        generate_fn=generate,
+                        **answer_kwargs,
+                    )
+                else:
+                    result = answer_question(question, index, settings, generate_fn=generate, **answer_kwargs)
+            _flush_telemetry_events(session, user=user, resource_id=str(conversation.id), events=ask_telemetry, settings=settings)
             if use_cache and fingerprint is not None and result.grounded:
                 try:
                     with store.transaction("storing semantic answer cache") as cache_session:

@@ -22,8 +22,9 @@ from app.core.config import Settings
 from app.db.models import Document, UploadJob
 from app.db.session import get_engine, get_session_factory
 from app.ingestion import pipeline as ingest_pipeline
-from app.services import llm
+from app.services import gemini, llm
 from app.services.study_kit import generate_and_save_study_kit
+from app.services.telemetry import log_ai_telemetry
 from app.storage.object_store import ObjectStore, create_object_store
 from app.storage.postgres_store import PostgresStore
 
@@ -149,6 +150,7 @@ def process_upload_job(job_id: uuid.UUID, settings: Settings, engine_mode: str |
                         "Creating summary, MCQs, flashcards & viva prep...",
                     )
                     try:
+                        telemetry_events: list[dict] = []
                         with factory() as kit_session:
                             doc = kit_session.get(Document, outcome.file_id)
                             if doc is not None:
@@ -156,7 +158,24 @@ def process_upload_job(job_id: uuid.UUID, settings: Settings, engine_mode: str |
                                 meta["study_kit_status"] = "generating"
                                 doc.extra_metadata = meta
                                 kit_session.commit()
-                                generate_and_save_study_kit(kit_session, doc, gen_settings)
+                                with gemini.telemetry_context("study_kit", telemetry_events.append):
+                                    kit = generate_and_save_study_kit(kit_session, doc, gen_settings)
+                                engine_tier = "local" if (kit.get("provider") in {"ollama", "local"}) else "cloud"
+                                for ev in telemetry_events:
+                                    log_ai_telemetry(
+                                        kit_session,
+                                        actor_user_id=owner_id,
+                                        resource_id=outcome.file_id,
+                                        step=str(ev.get("step") or "study_kit"),
+                                        engine_tier=engine_tier,
+                                        model_name=str(ev.get("model_name") or gen_settings.gemini_model),
+                                        status=str(ev.get("status") or "ok"),
+                                        duration_ms=int(ev.get("duration_ms") or 0),
+                                        token_count=int(ev.get("token_count") or 0),
+                                        fallback_used=str(ev.get("model_name") or "") != gen_settings.gemini_model,
+                                        error_kind=ev.get("error_kind"),
+                                    )
+                                kit_session.commit()
                     except Exception as kit_exc:
                         log.warning("Study kit generation failed for %s: %s", outcome.file_id, kit_exc)
                         with factory() as err_session:

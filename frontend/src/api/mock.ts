@@ -1,5 +1,5 @@
 import type {
-  AdminAiConfig, AiConfig, Conversation, Message, StudyDeck, StudyDeckCreateRequest, StudyKit, StudyKitResponse, StudyProgress, UploadJob, VivaEvaluateRequest, VivaEvaluation, WeakSpotDrillResponse,
+  AdminAiConfig, AiConfig, AnalyticsSummary, Conversation, DocumentShareEntry, DocumentSharesResponse, Message, NotificationsFeed, StudyDeck, StudyDeckCreateRequest, StudyKit, StudyKitResponse, StudyProgress, UploadJob, VivaEvaluateRequest, VivaEvaluation, WeakSpotDrillResponse,
 } from './client';
 import { buildAnkiCsv, buildStudyKitMarkdown } from '../utils/exportUtils.ts';
 
@@ -11,6 +11,8 @@ type State = {
   progress: Record<string, StudyProgress>;
   decks: StudyDeck[];
   adminKey?: string | null;
+  dailyLimit?: number;
+  shares?: Record<string, { link_access?: 'viewer' | 'editor' | null; list: DocumentShareEntry[] }>;
 };
 const key = 'contextvault.mock.dashboard';
 
@@ -23,9 +25,11 @@ function load(): State {
       progress: parsed?.progress ?? {},
       decks: parsed?.decks ?? [],
       adminKey: parsed && Object.prototype.hasOwnProperty.call(parsed, 'adminKey') ? parsed.adminKey : 'demo-cloud-key-9842',
+      dailyLimit: typeof parsed?.dailyLimit === 'number' ? parsed.dailyLimit : 20,
+      shares: parsed?.shares ?? {},
     };
   } catch {
-    return { jobs: [], conversations: [], progress: {}, decks: [], adminKey: 'demo-cloud-key-9842' };
+    return { jobs: [], conversations: [], progress: {}, decks: [], adminKey: 'demo-cloud-key-9842', dailyLimit: 20, shares: {} };
   }
 }
 
@@ -141,7 +145,8 @@ export const mockApi = {
     };
   },
   adminAiConfig: async (): Promise<AdminAiConfig> => {
-    const raw = load().adminKey ?? '';
+    const s = load();
+    const raw = s.adminKey ?? '';
     const last4 = raw ? raw.slice(-4) : null;
     return {
       cloud_configured: Boolean(raw),
@@ -153,11 +158,23 @@ export const mockApi = {
       retrieval_label: 'Hybrid Vector + Keyword',
       top_k: 6,
       min_score: 0.3,
+      daily_limit: s.dailyLimit ?? 20,
+      router_status: {
+        cascade: [
+          { tier: 'Tier 1 Flash', calls_today: 4, resting: null },
+          { tier: 'Tier 2 Flash', calls_today: 0, resting: null },
+        ],
+        active_tiers: 2,
+        resting_tiers: 0,
+        next_daily_reset_ist: '1:30 pm IST',
+      },
     };
   },
-  updateAdminAiConfig: async (payload: { cloud_api_key?: string; clear_key?: boolean; test_connection?: boolean }): Promise<AdminAiConfig> => {
+  updateAdminAiConfig: async (payload: { cloud_api_key?: string; clear_key?: boolean; test_connection?: boolean; daily_limit?: number }): Promise<AdminAiConfig> => {
     const state = load();
-    state.adminKey = payload.clear_key ? null : (payload.cloud_api_key ?? '').trim() || null;
+    if (payload.clear_key) state.adminKey = null;
+    else if (payload.cloud_api_key !== undefined) state.adminKey = payload.cloud_api_key.trim() || null;
+    if (typeof payload.daily_limit === 'number') state.dailyLimit = Math.max(0, payload.daily_limit);
     save(state);
     const cfg = await mockApi.adminAiConfig();
     return {
@@ -166,6 +183,86 @@ export const mockApi = {
         ? { ok: true, message: 'Cloud AI Engine connected and verified (demo).' }
         : null,
     };
+  },
+  wakeModels: async () => ({
+    woken: 0,
+    router_status: (await mockApi.adminAiConfig()).router_status!,
+  }),
+  notifications: async (): Promise<NotificationsFeed> => {
+    const state = load();
+    const limit = state.dailyLimit ?? 20;
+    const used = state.jobs.filter(j => j.completed).length;
+    return {
+      items: [],
+      usage: { limit, used, left: Math.max(0, limit - used), unlimited: limit === 0, next_free: '1:30 pm' },
+    };
+  },
+  analyticsSummary: async (days = 14): Promise<AnalyticsSummary> => {
+    const state = load();
+    const jobs = state.jobs.map(current);
+    const readyCount = jobs.filter(j => j.status === 'READY').length;
+    const totalCalls = Math.max(readyCount * 2, state.decks.length + state.conversations.length);
+    const limit = state.dailyLimit ?? 20;
+    return {
+      window_days: days,
+      usage: { limit, used: jobs.length, left: Math.max(0, limit - jobs.length), unlimited: limit === 0, next_free: '1:30 pm' },
+      overview: {
+        total_calls: totalCalls,
+        ok_calls: totalCalls,
+        error_calls: 0,
+        success_rate_pct: 100,
+        fallback_calls: 0,
+        total_tokens: totalCalls * 1850,
+        p50_latency_ms: 920,
+        p90_latency_ms: 1480,
+        uploads_ready: readyCount,
+        uploads_failed: jobs.filter(j => j.status === 'FAILED').length,
+        upload_p50_sec: 3.1,
+        upload_p90_sec: 4.8,
+        avg_quiz_pct: 84,
+      },
+      by_step: [
+        { step: 'study_kit', calls: Math.max(1, readyCount), p50_ms: 980, p90_ms: 1450, tokens: Math.max(1, readyCount) * 2400 },
+        { step: 'ask', calls: Math.max(1, state.conversations.length), p50_ms: 720, p90_ms: 1120, tokens: Math.max(1, state.conversations.length) * 950 },
+      ],
+      engine_breakdown: [
+        { engine: 'Turbo Cloud Neural v2', calls: Math.max(1, totalCalls) },
+      ],
+      upload_timings: { kept: jobs.length, max: 200, uploads: [] },
+    };
+  },
+  analyticsCsv: async () => new Blob(['Timestamp,Step,Engine,Status,DurationMs,Tokens,FallbackUsed,ErrorKind\n'], { type: 'text/csv;charset=utf-8' }),
+  listShares: async (id: string): Promise<DocumentSharesResponse> => {
+    const entry = load().shares?.[id];
+    return { file_id: id, link_access: entry?.link_access ?? null, shares: entry?.list ?? [] };
+  },
+  upsertShare: async (id: string, email: string, role: 'viewer' | 'editor') => {
+    const state = load();
+    state.shares ??= {};
+    const entry = state.shares[id] ?? { link_access: null, list: [] };
+    const clean = email.trim().toLowerCase();
+    entry.list = [...entry.list.filter(item => item.email !== clean), { email: clean, role, created_at: new Date().toISOString() }];
+    state.shares[id] = entry;
+    save(state);
+    return { file_id: id, email: clean, role };
+  },
+  removeShare: async (id: string, email: string) => {
+    const state = load();
+    const clean = email.trim().toLowerCase();
+    if (state.shares?.[id]) {
+      state.shares[id].list = state.shares[id].list.filter(item => item.email !== clean);
+      save(state);
+    }
+    return { removed: clean };
+  },
+  setLinkAccess: async (id: string, role: 'viewer' | 'editor' | null) => {
+    const state = load();
+    state.shares ??= {};
+    const entry = state.shares[id] ?? { link_access: null, list: [] };
+    entry.link_access = role;
+    state.shares[id] = entry;
+    save(state);
+    return { file_id: id, link_access: role };
   },
   testAdminAiConfig: async (cloud_api_key?: string) => {
     const keyVal = (cloud_api_key ?? load().adminKey ?? '').trim();
