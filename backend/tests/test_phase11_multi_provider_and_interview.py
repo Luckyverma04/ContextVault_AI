@@ -111,13 +111,16 @@ def test_multi_provider_encrypted_vault_and_smart_task_routing():
     assert "key-fast-edge-3333" not in raw_stored
     assert "key-deep-neural-4444" not in raw_stored
 
-    # Smart routing: fast tasks prefer fast_edge; heavy tasks prefer cloud_primary -> deep_neural
+    # Smart routing (Pro 3-Tier Split):
+    # - Tier B interactive tasks prefer fast_edge -> local_vault -> deep_neural (excluding cloud_primary upload quota)
     fast_slots = model_router.select_candidate_slots(saved, "fast_qa", mode="auto")
     assert fast_slots[0]["provider"] == "fast_edge"
-    assert [s["provider"] for s in fast_slots[:3]] == ["fast_edge", "cloud_primary", "cloud_primary"]
+    assert "cloud_primary" not in [s["provider"] for s in fast_slots]
+    assert [s["provider"] for s in fast_slots[:3]] == ["fast_edge", "local_vault", "deep_neural"]
 
+    # - Tier A upload/study_kit tasks route strictly to protected cloud_primary
     heavy_slots = model_router.select_candidate_slots(saved, "study_kit", mode="auto")
-    assert [s["provider"] for s in heavy_slots[:3]] == ["cloud_primary", "cloud_primary", "deep_neural"]
+    assert [s["provider"] for s in heavy_slots] == ["cloud_primary", "cloud_primary"]
 
     # Local mode selects strictly local_vault
     local_slots = model_router.select_candidate_slots(saved, "fast_qa", mode="local")

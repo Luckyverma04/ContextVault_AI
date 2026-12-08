@@ -6,7 +6,7 @@ import { buildAnkiCsv, buildStudyKitMarkdown } from '../utils/exportUtils.ts';
 type MockJob = UploadJob & { completed?: number; mode?: string };
 type MockConversation = Conversation & { messages: Message[] };
 type MockProviderKey = { id: string; label: string; rawKey: string; enabled: boolean };
-type MockProviderSlot = { id: string; label: string; description: string; enabled: boolean; model: string; base_url: string; keys: MockProviderKey[] };
+type MockProviderSlot = { id: string; label: string; role_badge?: string; description: string; enabled: boolean; model: string; base_url: string; keys: MockProviderKey[] };
 type State = {
   jobs: MockJob[];
   conversations: MockConversation[];
@@ -25,46 +25,51 @@ const DEFAULT_MOCK_SLOTS = (primaryKey: string | null): MockProviderSlot[] => [
   {
     id: 'cloud_primary',
     label: 'Turbo Cloud Slot A',
-    description: 'High-context study kit, multimodal & deep reasoning engine',
+    role_badge: 'Upload & Ingestion Only (Protected Quota)',
+    description: 'Upload & Ingestion Only — Protected high-context document, media & initial Study Kit engine',
     enabled: true,
     model: 'neural-studio-v2',
-    base_url: 'https://cloud.contextvault.invalid/v1',
+    base_url: 'cloud://primary-upload-only',
     keys: primaryKey ? [{ id: 'cloud_primary:0', label: 'Turbo Cloud Slot A Key #1', rawKey: primaryKey, enabled: true }] : [],
   },
   {
     id: 'fast_edge',
     label: 'Fast Edge Engine',
-    description: 'Ultra-fast quiz, chat, Ask-Inside & live audio STT engine',
+    role_badge: 'Primary Live Interview, Audio & Q&A Engine',
+    description: 'Primary Live Engine — Ultra-fast interactive Q&A, AI Interviewer, JD Questions & audio STT',
     enabled: false,
-    model: 'edge-70b-fast',
-    base_url: 'https://edge.contextvault.invalid/v1',
+    model: 'edge-oss-20b',
+    base_url: 'cloud://fast-edge-live',
     keys: [],
   },
   {
     id: 'backup_router',
     label: 'Backup Cloud Router',
-    description: 'Multi-model resilient backup routing pool',
+    role_badge: 'Multi-Model Interactive Backup',
+    description: 'Multi-model resilient backup routing pool for interactive queries',
     enabled: false,
-    model: 'router-balanced-v1',
-    base_url: 'https://router.contextvault.invalid/v1',
+    model: 'router-balanced-pool',
+    base_url: 'cloud://backup-router',
     keys: [],
   },
   {
     id: 'deep_neural',
     label: 'Deep Neural Engine',
+    role_badge: 'Deep Technical Reasoning Backup',
     description: 'Deep-reasoning & cost-efficient technical interview backup',
     enabled: false,
     model: 'deep-reasoner-v1',
-    base_url: 'https://deep.contextvault.invalid/v1',
+    base_url: 'cloud://deep-neural-engine',
     keys: [],
   },
   {
     id: 'local_vault',
     label: 'Local Vault Engine',
-    description: '100% offline private local model endpoint',
+    role_badge: 'Automatic Zero-Downtime Backup Engine (Local / Cloud Key)',
+    description: 'Automatic Zero-Downtime Backup — Keyless local runtime or encrypted cloud key endpoint',
     enabled: true,
-    model: 'local-vault-8b',
-    base_url: 'http://localhost:11434',
+    model: 'vault-qwen-7b',
+    base_url: 'vault://local-or-cloud-backup',
     keys: [],
   },
 ];
@@ -80,7 +85,7 @@ function load(): State {
       decks: parsed?.decks ?? [],
       adminKey,
       dailyLimit: typeof parsed?.dailyLimit === 'number' ? parsed.dailyLimit : 20,
-      autoFailover: Boolean(parsed?.autoFailover ?? false),
+      autoFailover: Boolean(parsed?.autoFailover ?? true),
       allowVideoDefault: Boolean(parsed?.allowVideoDefault ?? false),
       providerSlots: parsed?.providerSlots ?? DEFAULT_MOCK_SLOTS(adminKey),
       shares: parsed?.shares ?? {},
@@ -89,7 +94,7 @@ function load(): State {
     return {
       jobs: [], conversations: [], progress: {}, decks: [],
       adminKey: 'demo-cloud-key-9842', dailyLimit: 20,
-      autoFailover: false, allowVideoDefault: false,
+      autoFailover: true, allowVideoDefault: false,
       providerSlots: DEFAULT_MOCK_SLOTS('demo-cloud-key-9842'),
       shares: {},
     };
@@ -206,7 +211,7 @@ export const mockApi = {
       embed_mode: 'local',
       top_k: 6,
       min_score: 0.3,
-      auto_failover: Boolean(s.autoFailover ?? false),
+      auto_failover: Boolean(s.autoFailover ?? true),
       allow_video_default: Boolean(s.allowVideoDefault ?? false),
       vault_persisted: configured,
       vault_status_label: configured ? 'Persisted in Vault • Survives Restarts' : 'Not Configured',
@@ -216,22 +221,28 @@ export const mockApi = {
     const s = load();
     const raw = s.adminKey ?? '';
     const last4 = raw ? raw.slice(-4) : null;
-    const slots: ProviderSlotConfig[] = (s.providerSlots ?? DEFAULT_MOCK_SLOTS(raw)).map(slot => ({
-      id: slot.id,
-      label: slot.label,
-      description: slot.description,
-      enabled: slot.enabled,
-      model: slot.model,
-      base_url: slot.base_url,
-      keys: slot.keys.map((k, idx) => ({
-        id: `${slot.id}:${idx}`,
-        label: k.label,
-        masked_key: `Configured ••••${k.rawKey.slice(-4)}`,
-        key_last4: k.rawKey.slice(-4),
-        enabled: k.enabled,
-      })),
-    }));
-    const anyCloud = Boolean(raw) || slots.some(sl => sl.id !== 'local_vault' && sl.enabled && sl.keys.some(k => k.enabled));
+    const defaults = DEFAULT_MOCK_SLOTS(raw);
+    const slots: ProviderSlotConfig[] = (s.providerSlots ?? defaults).map(slot => {
+      const def = defaults.find(d => d.id === slot.id);
+      return {
+        id: slot.id,
+        label: slot.label,
+        role_badge: slot.role_badge ?? def?.role_badge,
+        description: slot.description,
+        enabled: slot.enabled,
+        model: slot.model,
+        base_url: slot.base_url,
+        keyless_local_ready: slot.id === 'local_vault' && slot.keys.length === 0,
+        keys: slot.keys.map((k, idx) => ({
+          id: `${slot.id}:${idx}`,
+          label: k.label,
+          masked_key: `Configured ••••${k.rawKey.slice(-4)}`,
+          key_last4: k.rawKey.slice(-4),
+          enabled: k.enabled,
+        })),
+      };
+    });
+    const anyCloud = Boolean(raw) || slots.some(sl => sl.enabled && sl.keys.some(k => k.enabled));
     return {
       cloud_configured: anyCloud,
       vault_persisted: anyCloud,
@@ -245,7 +256,7 @@ export const mockApi = {
       top_k: 6,
       min_score: 0.3,
       daily_limit: s.dailyLimit ?? 20,
-      auto_failover: Boolean(s.autoFailover ?? false),
+      auto_failover: Boolean(s.autoFailover ?? true),
       allow_video_default: Boolean(s.allowVideoDefault ?? false),
       provider_slots: slots,
       router_status: {

@@ -31,7 +31,7 @@ export function AdminKeyModal({
   const [config, setConfig] = useState<AdminAiConfig | null>(null);
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [dailyLimitInput, setDailyLimitInput] = useState('20');
-  const [autoFailover, setAutoFailover] = useState(false);
+  const [autoFailover, setAutoFailover] = useState(true);
   const [allowVideoDefault, setAllowVideoDefault] = useState(false);
   const [activeSlotId, setActiveSlotId] = useState<string>('cloud_primary');
   const [newSlotKey, setNewSlotKey] = useState('');
@@ -54,7 +54,7 @@ export function AdminKeyModal({
         if (!active) return;
         setConfig(cfg);
         if (typeof cfg.daily_limit === 'number') setDailyLimitInput(String(cfg.daily_limit));
-        setAutoFailover(Boolean(cfg.auto_failover));
+        setAutoFailover(cfg.auto_failover ?? true);
         setAllowVideoDefault(Boolean(cfg.allow_video_default));
         const firstSlot = cfg.provider_slots?.[0];
         if (firstSlot) {
@@ -186,7 +186,10 @@ export function AdminKeyModal({
     setStatusMessage(null);
     try {
       const pid = providerId || activeSlot?.id || 'cloud_primary';
-      const candidate = (pid === activeSlot?.id ? newSlotKey.trim() : '') || apiKeyInput.trim() || undefined;
+      const candidate =
+        (pid === activeSlot?.id ? newSlotKey.trim() : '') ||
+        (pid === 'cloud_primary' ? apiKeyInput.trim() : '') ||
+        undefined;
       const res = await onTestKey({
         provider_id: pid,
         ...(candidate ? { cloud_api_key: candidate } : {}),
@@ -264,7 +267,9 @@ export function AdminKeyModal({
                     >
                       <span>{slot.label}</span>
                       <span className="ml-1.5 opacity-75">
-                        ({slot.id === 'local_vault' ? (slot.enabled ? 'On' : 'Off') : `${slot.keys.filter(k => k.enabled).length} key`})
+                        ({slot.id === 'local_vault'
+                          ? (slot.keys.some(k => k.enabled) ? `${slot.keys.filter(k => k.enabled).length} cloud key` : slot.enabled ? 'Local Ready' : 'Off')
+                          : `${slot.keys.filter(k => k.enabled).length} key`})
                       </span>
                     </button>
                   ))}
@@ -274,8 +279,24 @@ export function AdminKeyModal({
                   <div className="surface-row space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
-                        <p className="text-sm font-semibold text-white">{activeSlot.label}</p>
-                        <p className="text-xs text-slate-300">{activeSlot.description}</p>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="text-sm font-semibold text-white">{activeSlot.label}</p>
+                          {activeSlot.role_badge && (
+                            <span className="rounded-full border border-sky-300/35 bg-sky-400/15 px-2.5 py-0.5 text-[10px] font-semibold text-sky-100">
+                              {activeSlot.role_badge}
+                            </span>
+                          )}
+                          {activeSlot.id === 'local_vault' && (
+                            <span className="rounded-full border border-emerald-300/35 bg-emerald-400/15 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-100">
+                              {activeSlot.keys.some(k => k.enabled)
+                                ? 'Cloud Key Mode'
+                                : activeSlot.keyless_local_ready !== false
+                                  ? 'Ready (Local No-Key Mode)'
+                                  : 'Key Required for Remote URL'}
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-0.5 text-xs text-slate-300">{activeSlot.description}</p>
                       </div>
                       <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
                         <input
@@ -309,56 +330,69 @@ export function AdminKeyModal({
                       </label>
                     </div>
 
-                    {activeSlot.id !== 'local_vault' && (
-                      <div className="space-y-2 border-t border-white/10 pt-2">
-                        <p className="text-xs font-medium text-slate-200">Encrypted API Keys ({activeSlot.keys.length})</p>
-                        {activeSlot.keys.length === 0 ? (
-                          <p className="text-xs text-slate-400">No keys stored in {activeSlot.label} yet.</p>
-                        ) : (
-                          <div className="space-y-1.5">
-                            {activeSlot.keys.map((k, idx) => (
-                              <div key={k.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/10 bg-black/20 px-2.5 py-1.5 text-xs">
-                                <div className="min-w-0">
-                                  <span className="font-medium text-white">{k.label}</span>
-                                  <span className="ml-2 font-mono text-slate-300">{k.masked_key}</span>
-                                </div>
-                                <div className="flex items-center gap-1.5">
-                                  <button type="button" className="nav-button py-0.5 px-2 text-[11px]" disabled={saving || idx === 0} onClick={() => void handleMoveKey(activeSlot, idx, -1)}>↑</button>
-                                  <button type="button" className="nav-button py-0.5 px-2 text-[11px]" disabled={saving || idx === activeSlot.keys.length - 1} onClick={() => void handleMoveKey(activeSlot, idx, 1)}>↓</button>
-                                  <button type="button" className="nav-button py-0.5 px-2 text-[11px]" disabled={saving} onClick={() => void handleSlotAction(activeSlot.id, { toggle_key_id: k.id }, 'Updated key state.')}>
-                                    {k.enabled ? 'Active' : 'Paused'}
-                                  </button>
-                                  <button type="button" className="danger-button py-0.5 px-2 text-[11px]" disabled={saving} onClick={() => void handleSlotAction(activeSlot.id, { remove_key_id: k.id }, 'Removed key.')}>
-                                    Remove
-                                  </button>
-                                </div>
-                              </div>
-                            ))}
-                          </div>
+                    <div className="space-y-2 border-t border-white/10 pt-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-xs font-medium text-slate-200">
+                          {activeSlot.id === 'local_vault'
+                            ? `Optional Cloud Backup API Keys (${activeSlot.keys.length})`
+                            : `Encrypted API Keys (${activeSlot.keys.length})`}
+                        </p>
+                        {activeSlot.id === 'local_vault' && (
+                          <span className="text-[11px] text-slate-400">
+                            Leave empty for local keyless runtime; add an encrypted key for remote cloud backup endpoints.
+                          </span>
                         )}
-
-                        <div className="grid gap-2 sm:grid-cols-[1fr_1.4fr_auto]">
-                          <input
-                            className="field text-xs"
-                            placeholder="Optional label (e.g. Key #2)"
-                            value={newSlotKeyLabel}
-                            disabled={saving}
-                            onChange={e => setNewSlotKeyLabel(e.target.value)}
-                          />
-                          <input
-                            className="field font-mono text-xs"
-                            type={showKey ? 'text' : 'password'}
-                            placeholder={`Paste key for ${activeSlot.label}…`}
-                            value={newSlotKey}
-                            disabled={saving}
-                            onChange={e => setNewSlotKey(e.target.value)}
-                          />
-                          <button type="button" className="nav-button text-xs" disabled={saving || newSlotKey.trim().length < 10} onClick={() => void handleAddSlotKey()}>
-                            + Add Key
-                          </button>
-                        </div>
                       </div>
-                    )}
+                      {activeSlot.keys.length === 0 ? (
+                        <p className="text-xs text-slate-400">
+                          {activeSlot.id === 'local_vault'
+                            ? 'No cloud key stored — local endpoint runs in zero-key mode when reachable.'
+                            : `No keys stored in ${activeSlot.label} yet.`}
+                        </p>
+                      ) : (
+                        <div className="space-y-1.5">
+                          {activeSlot.keys.map((k, idx) => (
+                            <div key={k.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/10 bg-black/20 px-2.5 py-1.5 text-xs">
+                              <div className="min-w-0">
+                                <span className="font-medium text-white">{k.label}</span>
+                                <span className="ml-2 font-mono text-slate-300">{k.masked_key}</span>
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                <button type="button" className="nav-button py-0.5 px-2 text-[11px]" disabled={saving || idx === 0} onClick={() => void handleMoveKey(activeSlot, idx, -1)}>↑</button>
+                                <button type="button" className="nav-button py-0.5 px-2 text-[11px]" disabled={saving || idx === activeSlot.keys.length - 1} onClick={() => void handleMoveKey(activeSlot, idx, 1)}>↓</button>
+                                <button type="button" className="nav-button py-0.5 px-2 text-[11px]" disabled={saving} onClick={() => void handleSlotAction(activeSlot.id, { toggle_key_id: k.id }, 'Updated key state.')}>
+                                  {k.enabled ? 'Active' : 'Paused'}
+                                </button>
+                                <button type="button" className="danger-button py-0.5 px-2 text-[11px]" disabled={saving} onClick={() => void handleSlotAction(activeSlot.id, { remove_key_id: k.id }, 'Removed key.')}>
+                                  Remove
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="grid gap-2 sm:grid-cols-[1fr_1.4fr_auto]">
+                        <input
+                          className="field text-xs"
+                          placeholder="Optional label (e.g. Key #2)"
+                          value={newSlotKeyLabel}
+                          disabled={saving}
+                          onChange={e => setNewSlotKeyLabel(e.target.value)}
+                        />
+                        <input
+                          className="field font-mono text-xs"
+                          type={showKey ? 'text' : 'password'}
+                          placeholder={activeSlot.id === 'local_vault' ? 'Optional cloud backup key…' : `Paste key for ${activeSlot.label}…`}
+                          value={newSlotKey}
+                          disabled={saving}
+                          onChange={e => setNewSlotKey(e.target.value)}
+                        />
+                        <button type="button" className="nav-button text-xs" disabled={saving || newSlotKey.trim().length < 10} onClick={() => void handleAddSlotKey()}>
+                          + Add Key
+                        </button>
+                      </div>
+                    </div>
                   </div>
                 )}
               </div>
@@ -396,8 +430,8 @@ export function AdminKeyModal({
                     onChange={e => setAutoFailover(e.target.checked)}
                   />
                   <span>
-                    <strong className="block text-white">Auto-Switch Backup Keys Without Asking</strong>
-                    <span className="text-slate-400">OFF (default) asks permission before consuming backup/secondary slots on 429/503.</span>
+                    <strong className="block text-white">Auto-Failover Active (Zero-Downtime Chain)</strong>
+                    <span className="text-slate-400">ON (default) seamlessly switches interactive Q&amp;A/interviews to backup engines on 429/503 without consuming upload quota.</span>
                   </span>
                 </label>
 

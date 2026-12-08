@@ -245,33 +245,38 @@ _runtime_provider_vault: Optional[dict] = None
 PROVIDER_SLOTS: dict[str, dict[str, str]] = {
     "cloud_primary": {
         "label": "Turbo Cloud Slot A",
-        "description": "High-context study kit, multimodal & deep reasoning engine",
+        "role_badge": "Upload & Ingestion Only (Protected Quota)",
+        "description": "Upload & Ingestion Only — Protected high-context document, media & initial Study Kit engine",
         "default_base_url": "https://generativelanguage.googleapis.com/v1beta",
         "default_model": "gemini-3.8-flash",
     },
     "fast_edge": {
         "label": "Fast Edge Engine",
-        "description": "Ultra-fast quiz, chat, Ask-Inside & live audio STT engine",
+        "role_badge": "Primary Live Interview, Audio & Q&A Engine",
+        "description": "Primary Live Engine — Ultra-fast interactive Q&A, AI Interviewer, JD Questions & audio STT",
         "default_base_url": "https://api.groq.com/openai/v1",
-        "default_model": "llama-3.3-70b-versatile",
+        "default_model": "openai/gpt-oss-20b",
     },
     "backup_router": {
         "label": "Backup Cloud Router",
-        "description": "Multi-model resilient backup routing pool",
+        "role_badge": "Multi-Model Interactive Backup",
+        "description": "Multi-model resilient backup routing pool for interactive queries",
         "default_base_url": "https://openrouter.ai/api/v1",
         "default_model": "meta-llama/llama-3.3-70b-instruct:free",
     },
     "deep_neural": {
         "label": "Deep Neural Engine",
+        "role_badge": "Deep Technical Reasoning Backup",
         "description": "Deep-reasoning & cost-efficient technical interview backup",
         "default_base_url": "https://api.deepseek.com/v1",
         "default_model": "deepseek-chat",
     },
     "local_vault": {
         "label": "Local Vault Engine",
-        "description": "100% offline private local model endpoint",
-        "default_base_url": "http://localhost:11434",
-        "default_model": "llama3.2",
+        "role_badge": "Automatic Zero-Downtime Backup Engine (Local / Cloud Key)",
+        "description": "Automatic Zero-Downtime Backup — Keyless local runtime or encrypted cloud key endpoint",
+        "default_base_url": "http://localhost:11434/v1",
+        "default_model": "qwen2.5:7b",
     },
 }
 
@@ -286,12 +291,17 @@ def default_provider_vault(settings: Settings | None = None) -> dict:
         if settings and pid == "cloud_primary":
             model = settings.gemini_model or model
         elif settings and pid == "local_vault":
-            base_url = settings.ollama_url or base_url
-            model = settings.llm_model or model
+            raw_url = (settings.ollama_url or "").strip().rstrip("/")
+            if raw_url and raw_url != "http://localhost:11434":
+                base_url = raw_url
+            raw_model = (settings.llm_model or "").strip()
+            if raw_model and raw_model != "llama3.2":
+                model = raw_model
         keys = [{"id": f"{pid}:0", "label": f"{meta['label']} Key #1", "api_key": cloud_key, "enabled": True}] if (pid == "cloud_primary" and cloud_key) else []
         providers[pid] = {
             "id": pid,
             "label": meta["label"],
+            "role_badge": meta["role_badge"],
             "description": meta["description"],
             "enabled": True if (pid in {"cloud_primary", "local_vault"} or keys) else False,
             "base_url": base_url,
@@ -300,7 +310,7 @@ def default_provider_vault(settings: Settings | None = None) -> dict:
         }
     return {
         "providers": providers,
-        "auto_failover": False,
+        "auto_failover": True,
         "allow_video_default": False,
     }
 
@@ -347,7 +357,7 @@ def _normalize_vault_payload(raw: object, settings: Settings | None = None) -> d
             "enabled": True,
         }]
         base["providers"]["cloud_primary"]["enabled"] = True
-    base["auto_failover"] = bool(raw.get("auto_failover", False))
+    base["auto_failover"] = bool(raw.get("auto_failover", True))
     base["allow_video_default"] = bool(raw.get("allow_video_default", False))
     return base
 

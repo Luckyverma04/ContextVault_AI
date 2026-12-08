@@ -32,6 +32,48 @@ from app.services.model_router import FailoverPermissionRequiredError
 log = logging.getLogger(__name__)
 
 _policy_ctx: ContextVar[dict | None] = ContextVar("llm_failover_policy", default=None)
+_last_dispatch_info: ContextVar[dict | None] = ContextVar("llm_last_dispatch_info", default=None)
+
+
+def get_last_dispatch_info() -> dict[str, object]:
+    """Return subtle routing telemetry (engine_used, provider, failover_recovered) from the last call."""
+    info = _last_dispatch_info.get()
+    return dict(info) if isinstance(info, dict) else {}
+
+
+def token_budget_for_task(
+    task_type: str = "default",
+    *,
+    vault: dict | None = None,
+    settings: Settings | None = None,
+    mode: str = "auto",
+) -> dict[str, int | bool]:
+    """Return compact token budgets when routing through free-tier Fast Edge (~7k-8k TPM safe)."""
+    policy = _policy_ctx.get() or {}
+    resolved_vault = vault or policy.get("vault") or get_runtime_provider_vault(settings)
+    resolved_mode = normalize_mode_alias(mode) or (settings.llm_provider if settings else "auto")
+    candidates = model_router.select_candidate_slots(
+        resolved_vault,
+        task_type or str(policy.get("task_type") or "default"),
+        mode=resolved_mode,
+        target_slot_id=policy.get("target_slot_id"),
+        settings=settings,
+    )
+    if candidates and candidates[0].get("provider") == "fast_edge":
+        return {
+            "compact": True,
+            "max_context_chars": 10000,
+            "max_chunks": 6,
+            "max_history_turns": 3,
+            "max_output_tokens": 900,
+        }
+    return {
+        "compact": False,
+        "max_context_chars": 28000,
+        "max_chunks": 12,
+        "max_history_turns": 6,
+        "max_output_tokens": 2048,
+    }
 
 
 @contextmanager
@@ -107,7 +149,7 @@ def _has_multi_provider_vault(settings: Settings, policy: dict | None) -> bool:
         return True
     vault = (policy or {}).get("vault") or get_runtime_provider_vault(settings)
     providers = vault.get("providers") or {}
-    for pid in ("fast_edge", "backup_router", "deep_neural"):
+    for pid in ("fast_edge", "backup_router", "deep_neural", "local_vault"):
         prov = providers.get(pid) or {}
         if prov.get("enabled") and any(k.get("enabled", True) and k.get("api_key") for k in (prov.get("keys") or [])):
             return True
@@ -117,13 +159,7 @@ def _has_multi_provider_vault(settings: Settings, policy: dict | None) -> bool:
 
 def _run_slot(slot: dict, prompt: str, settings: Settings, *, json_mode: bool = False, max_output_tokens: int = 2048):
     pid = slot["provider"]
-    if pid == "local_vault":
-        local_settings = dataclasses.replace(
-            settings,
-            ollama_url=slot.get("base_url") or settings.ollama_url,
-            llm_model=slot.get("model") or settings.llm_model,
-        )
-        return ollama.generate_json(prompt, local_settings, max_output_tokens=min(max_output_tokens, 6144)) if json_mode else ollama.generate(prompt, local_settings)
+    effective_max_tokens = min(max_output_tokens, 1600) if pid == "fast_edge" else max_output_tokens
     if pid == "cloud_primary":
         slot_settings = dataclasses.replace(
             settings,
@@ -131,7 +167,40 @@ def _run_slot(slot: dict, prompt: str, settings: Settings, *, json_mode: bool = 
             gemini_model=slot.get("model") or settings.gemini_model,
         )
         with gemini.single_hit_context(True):
-            return gemini.generate_json(prompt, slot_settings, max_output_tokens=max_output_tokens) if json_mode else gemini.generate(prompt, slot_settings)
+            return gemini.generate_json(prompt, slot_settings, max_output_tokens=effective_max_tokens) if json_mode else gemini.generate(prompt, slot_settings)
+    if pid == "local_vault":
+        base_url = str(slot.get("base_url") or settings.ollama_url or "http://localhost:11434/v1").strip()
+        use_openai_compat = "/v1" in base_url.lower() or "ollama.com" in base_url.lower() or not slot.get("keyless_local", True)
+        if use_openai_compat:
+            if json_mode:
+                return openai_compat.generate_json(
+                    prompt,
+                    base_url=base_url,
+                    api_key=str(slot.get("api_key") or "ollama"),
+                    model=slot["model"],
+                    temperature=settings.llm_temperature,
+                    max_output_tokens=min(effective_max_tokens, 4096),
+                    timeout=min(settings.request_timeout, 45.0),
+                    slot_id=slot["slot_id"],
+                    slot_label=slot["label"],
+                )
+            return openai_compat.generate(
+                prompt,
+                base_url=base_url,
+                api_key=str(slot.get("api_key") or "ollama"),
+                model=slot["model"],
+                temperature=settings.llm_temperature,
+                max_output_tokens=min(effective_max_tokens, 4096),
+                timeout=min(settings.request_timeout, 45.0),
+                slot_id=slot["slot_id"],
+                slot_label=slot["label"],
+            )
+        local_settings = dataclasses.replace(
+            settings,
+            ollama_url=base_url,
+            llm_model=slot.get("model") or settings.llm_model,
+        )
+        return ollama.generate_json(prompt, local_settings, max_output_tokens=min(effective_max_tokens, 6144)) if json_mode else ollama.generate(prompt, local_settings)
     if json_mode:
         return openai_compat.generate_json(
             prompt,
@@ -139,7 +208,7 @@ def _run_slot(slot: dict, prompt: str, settings: Settings, *, json_mode: bool = 
             api_key=slot["api_key"],
             model=slot["model"],
             temperature=settings.llm_temperature,
-            max_output_tokens=max_output_tokens,
+            max_output_tokens=effective_max_tokens,
             timeout=settings.request_timeout,
             slot_id=slot["slot_id"],
             slot_label=slot["label"],
@@ -150,18 +219,25 @@ def _run_slot(slot: dict, prompt: str, settings: Settings, *, json_mode: bool = 
         api_key=slot["api_key"],
         model=slot["model"],
         temperature=settings.llm_temperature,
-        max_output_tokens=max_output_tokens,
+        max_output_tokens=effective_max_tokens,
         timeout=settings.request_timeout,
         slot_id=slot["slot_id"],
         slot_label=slot["label"],
     )
 
 
+def _protected_cloud_fallback(vault: dict, skip_slots: set[str]) -> dict | None:
+    """Return an active non-resting cloud_primary slot only for explicit user-approved fallback."""
+    slots = model_router.select_candidate_slots(vault, "study_kit", mode="cloud", skip_slots=skip_slots)
+    return slots[0] if slots else None
+
+
 def _dispatch_with_failover(prompt: str, settings: Settings, *, json_mode: bool = False, max_output_tokens: int = 2048):
+    _last_dispatch_info.set(None)
     policy = _policy_ctx.get() or {}
     vault = policy.get("vault") or get_runtime_provider_vault(settings)
     task_type = str(policy.get("task_type") or "default")
-    auto_failover = bool(policy.get("auto_failover", vault.get("auto_failover", False)))
+    auto_failover = bool(policy.get("auto_failover", vault.get("auto_failover", True)))
     approved_fallback = bool(policy.get("approved_fallback", False))
     target_slot_id = policy.get("target_slot_id")
     mode = settings.llm_provider or "auto"
@@ -176,24 +252,55 @@ def _dispatch_with_failover(prompt: str, settings: Settings, *, json_mode: bool 
     if not candidates:
         raise GeminiError("All configured AI engines are currently in cooldown or unconfigured.")
 
+    failed_ids: set[str] = set()
     idx = 0
     while idx < len(candidates):
         slot = candidates[idx]
         try:
-            return _run_slot(slot, prompt, settings, json_mode=json_mode, max_output_tokens=max_output_tokens)
-        except GeminiError as exc:
+            result = _run_slot(slot, prompt, settings, json_mode=json_mode, max_output_tokens=max_output_tokens)
+            _last_dispatch_info.set({
+                "engine_used": slot.get("label") or "AI Engine",
+                "provider": slot.get("provider") or "",
+                "slot_id": slot.get("slot_id") or "",
+                "failover_recovered": idx > 0,
+            })
+            return result
+        except (GeminiError, ollama.OllamaError) as exc:
             status_code = getattr(exc, "status_code", None)
-            is_limit_or_load = status_code in (429, 500, 502, 503, 504) or "rate limit" in str(exc).lower() or "high demand" in str(exc).lower() or "overloaded" in str(exc).lower()
+            msg_low = str(exc).lower()
+            is_limit_or_load = (
+                status_code in (429, 500, 502, 503, 504)
+                or "rate limit" in msg_low
+                or "high demand" in msg_low
+                or "overloaded" in msg_low
+                or "cannot reach" in msg_low
+                or "unreachable" in msg_low
+                or "timed out" in msg_low
+            )
             if is_limit_or_load:
                 wait_sec = int(getattr(exc, "cooldown_seconds", 60) or 60)
                 info = {"kind": getattr(exc, "error_kind", "overloaded") or "overloaded", "wait_sec": wait_sec, "detail": str(exc)[:120]}
                 wait_sec = model_router.rest_slot(slot["slot_id"], info, key_last4=(slot.get("api_key") or "")[-4:])
+                failed_ids.add(slot["slot_id"])
                 backup = candidates[idx + 1] if idx + 1 < len(candidates) else None
                 if auto_failover or approved_fallback:
-                    if backup is None:
-                        raise
-                    idx += 1
-                    continue
+                    if backup is not None:
+                        idx += 1
+                        continue
+                    # Interactive chain exhausted: never silently drain protected cloud_primary upload quota.
+                    if task_type not in model_router.INGESTION_ONLY_TASKS and not approved_fallback:
+                        protected = _protected_cloud_fallback(vault, failed_ids)
+                        if protected is not None:
+                            raise FailoverPermissionRequiredError(
+                                f"{slot['label']} limit reached (resets in {wait_sec}s). Interactive backup slots are unavailable — switch to protected {protected['label']}?",
+                                status_code=429 if status_code == 429 else 503,
+                                cooldown_seconds=wait_sec,
+                                failed_slot_id=slot["slot_id"],
+                                failed_slot_label=slot["label"],
+                                available_backup_slot=protected["slot_id"],
+                                backup_label=protected["label"],
+                            ) from None
+                    raise
                 if backup is not None:
                     raise FailoverPermissionRequiredError(
                         f"{slot['label']} limit reached (resets in {wait_sec}s). Switch to {backup['label']} to retry?",

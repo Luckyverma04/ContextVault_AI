@@ -21,9 +21,25 @@ _SESSION = requests.Session()
 _SESSION.mount("https://", HTTPAdapter(pool_connections=16, pool_maxsize=16))
 
 _VENDOR_WORDS = re.compile(
-    r"\b(?:groq|openrouter|deepseek|openai|gemini|ollama|together|fireworks)\b",
+    r"\b(?:groq|openrouter|deepseek|openai/gpt-oss-[a-z0-9._-]+|gpt-oss-[a-z0-9._-]+|openai|gemini|ollama|together|fireworks)\b",
     re.IGNORECASE,
 )
+
+
+def is_local_endpoint(url: str) -> bool:
+    return model_router.is_local_endpoint_url(url)
+
+
+def normalize_v1_base_url(base_url: str) -> str:
+    cleaned = (base_url or "").strip().rstrip("/")
+    if not cleaned:
+        return "http://localhost:11434/v1"
+    low = cleaned.lower()
+    if low.endswith("/v1") or low.endswith("/v1beta"):
+        return cleaned
+    if is_local_endpoint(cleaned) or "ollama.com" in low:
+        return f"{cleaned}/v1"
+    return cleaned
 
 
 class CloudProviderError(GeminiError):
@@ -122,17 +138,21 @@ def generate(
     slot_label: str = "Fast Edge Engine",
 ) -> str:
     """Execute one single-hit chat completion against an OpenAI-compatible provider."""
-    if not api_key:
-        raise CloudProviderError(f"{slot_label} API key is not configured.", status_code=400, error_kind="rejected", slot_id=slot_id)
+    effective_key = (api_key or "").strip()
+    if not effective_key:
+        if slot_id.startswith("local_vault") and is_local_endpoint(base_url):
+            effective_key = "ollama"
+        else:
+            raise CloudProviderError(f"{slot_label} API key is not configured.", status_code=400, error_kind="rejected", slot_id=slot_id)
 
-    key4 = api_key[-4:]
+    key4 = effective_key[-4:]
     fake_fault = model_router.check_fake_fault(slot_id) or model_router.check_fake_fault(model)
     if fake_fault is not None:
         fault_status, fault_body = fake_fault
         fake_resp = type("FaultResp", (), {"status_code": fault_status, "text": fault_body, "headers": {}})()
         raise _explain_error(fake_resp, slot_id=slot_id, slot_label=slot_label, key_last4=key4)
 
-    url = f"{base_url.rstrip('/')}/chat/completions"
+    url = f"{normalize_v1_base_url(base_url)}/chat/completions"
     payload: dict[str, object] = {
         "model": model,
         "messages": _messages_for(prompt),
@@ -145,7 +165,7 @@ def generate(
     extra_headers = {"HTTP-Referer": "https://contextvault.local", "X-Title": "ContextVault AI"} if "openrouter" in base_url.lower() else None
     t0 = time.monotonic()
     try:
-        resp = _post_fn()(url, headers=_headers(api_key, extra=extra_headers), json=payload, timeout=timeout)
+        resp = _post_fn()(url, headers=_headers(effective_key, extra=extra_headers), json=payload, timeout=timeout)
     except requests.RequestException as exc:
         info = {"kind": "overloaded", "detail": f"{slot_label} unreachable", "wait_sec": 60}
         wait_sec = model_router.rest_slot(slot_id, info, key_last4=key4)
@@ -161,7 +181,7 @@ def generate(
         if resp.status_code == 400 and json_mode and "response_format" in payload:
             # Retry once without response_format if a router model rejects json_object schema.
             payload_no_rf = {k: v for k, v in payload.items() if k != "response_format"}
-            resp = _post_fn()(url, headers=_headers(api_key, extra=extra_headers), json=payload_no_rf, timeout=timeout)
+            resp = _post_fn()(url, headers=_headers(effective_key, extra=extra_headers), json=payload_no_rf, timeout=timeout)
         if resp.status_code >= 400:
             raise _explain_error(resp, slot_id=slot_id, slot_label=slot_label, key_last4=key4)
 

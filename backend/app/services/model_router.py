@@ -46,18 +46,43 @@ class FailoverPermissionRequiredError(OllamaError):
         self.backup_label = backup_label
 
 
+INGESTION_ONLY_TASKS = frozenset({
+    "upload",
+    "ingestion",
+    "media_extract",
+    "study_kit",
+    "study_kit_initial",
+    "heavy_analysis",
+})
+
 TASK_PROVIDER_PRIORITY: dict[str, tuple[str, ...]] = {
-    "fast_qa": ("fast_edge", "cloud_primary", "backup_router", "deep_neural", "local_vault"),
-    "ask_inside": ("fast_edge", "cloud_primary", "backup_router", "deep_neural", "local_vault"),
-    "quiz": ("fast_edge", "cloud_primary", "backup_router", "deep_neural", "local_vault"),
-    "audio_interview": ("fast_edge", "cloud_primary", "backup_router", "deep_neural", "local_vault"),
+    # Tier A — Upload & Heavy Ingestion ONLY (protected quota; never drained by live chat/interview)
+    "upload": ("cloud_primary",),
+    "ingestion": ("cloud_primary",),
+    "media_extract": ("cloud_primary",),
+    "study_kit": ("cloud_primary",),
+    "study_kit_initial": ("cloud_primary",),
+    "heavy_analysis": ("cloud_primary",),
+    # Tier B — Live Interactive Engine (Fast Edge primary -> Local/Cloud Vault automatic backup -> Cloud backups; excludes cloud_primary)
+    "chat": ("fast_edge", "local_vault", "backup_router", "deep_neural"),
+    "qa": ("fast_edge", "local_vault", "backup_router", "deep_neural"),
+    "fast_qa": ("fast_edge", "local_vault", "backup_router", "deep_neural"),
+    "interview": ("fast_edge", "local_vault", "backup_router", "deep_neural"),
+    "audio_interview": ("fast_edge", "local_vault", "backup_router", "deep_neural"),
+    "audio_prefetch": ("fast_edge", "local_vault", "backup_router", "deep_neural"),
+    "jd_questions": ("fast_edge", "local_vault", "backup_router", "deep_neural"),
+    "ask_inside": ("fast_edge", "local_vault", "backup_router", "deep_neural"),
+    "viva_eval": ("fast_edge", "local_vault", "backup_router", "deep_neural"),
+    "quiz": ("fast_edge", "local_vault", "backup_router", "deep_neural"),
     "audio_stt": ("fast_edge", "local_vault"),
-    "study_kit": ("cloud_primary", "deep_neural", "backup_router", "fast_edge", "local_vault"),
-    "heavy_analysis": ("cloud_primary", "deep_neural", "backup_router", "fast_edge", "local_vault"),
-    "viva_eval": ("cloud_primary", "deep_neural", "fast_edge", "backup_router", "local_vault"),
-    "jd_questions": ("cloud_primary", "deep_neural", "backup_router", "fast_edge", "local_vault"),
-    "default": ("cloud_primary", "fast_edge", "backup_router", "deep_neural", "local_vault"),
+    "default": ("fast_edge", "local_vault", "backup_router", "deep_neural"),
 }
+
+
+def is_local_endpoint_url(url: str) -> bool:
+    """Return True when an OpenAI-compatible base URL points to a loopback/local runtime."""
+    low = (url or "").strip().lower()
+    return any(host in low for host in ("localhost", "127.0.0.1", "[::1]", "host.docker.internal", "0.0.0.0"))
 
 _LA_TZ = ZoneInfo("America/Los_Angeles")
 _IST_TZ = ZoneInfo("Asia/Kolkata")
@@ -323,45 +348,87 @@ def select_candidate_slots(
     resolved_vault = vault or get_runtime_provider_vault(settings)
     providers = resolved_vault.get("providers") or {}
     norm_mode = (mode or "auto").strip().lower()
+    skipped = skip_slots or set()
+
+    def _local_vault_slots() -> list[dict[str, Any]]:
+        lv = providers.get("local_vault") or {}
+        if not lv.get("enabled", True):
+            return []
+        lv_meta = PROVIDER_SLOTS["local_vault"]
+        lv_base = str(lv.get("base_url") or (settings.ollama_url if settings else "") or lv_meta["default_base_url"]).strip()
+        lv_model = str(lv.get("model") or (settings.llm_model if settings else "") or lv_meta["default_model"]).strip()
+        if lv_model == "llama3.2":
+            lv_model = lv_meta["default_model"]
+        out: list[dict[str, Any]] = []
+        lv_keys = lv.get("keys") or []
+        for idx, entry in enumerate(lv_keys):
+            if not entry.get("enabled", True):
+                continue
+            api_key = str(entry.get("api_key") or "").strip()
+            if not api_key:
+                continue
+            sid = str(entry.get("id") or f"local_vault:{idx}")
+            if sid in skipped or slot_resting_until(sid) > 0:
+                continue
+            out.append({
+                "slot_id": sid,
+                "provider": "local_vault",
+                "label": str(entry.get("label") or f"{lv_meta['label']} Key #{idx + 1}"),
+                "role_badge": lv_meta.get("role_badge", ""),
+                "api_key": api_key,
+                "keyless_local": False,
+                "base_url": lv_base,
+                "model": lv_model,
+            })
+        if not out and (is_local_endpoint_url(lv_base) or not lv_keys):
+            sid = "local_vault:0"
+            if sid not in skipped and slot_resting_until(sid) == 0.0 and is_local_endpoint_url(lv_base):
+                out.append({
+                    "slot_id": sid,
+                    "provider": "local_vault",
+                    "label": lv_meta["label"],
+                    "role_badge": lv_meta.get("role_badge", ""),
+                    "api_key": "ollama",
+                    "keyless_local": True,
+                    "base_url": lv_base,
+                    "model": lv_model,
+                })
+        return out
+
     if norm_mode in {"ollama", "local"}:
         lv = providers.get("local_vault") or {}
         if not lv.get("enabled", True):
             return []
+        local_slots = _local_vault_slots()
+        if local_slots:
+            return local_slots
+        lv_meta = PROVIDER_SLOTS["local_vault"]
         return [{
             "slot_id": "local_vault:0",
             "provider": "local_vault",
-            "label": PROVIDER_SLOTS["local_vault"]["label"],
-            "api_key": "",
-            "base_url": lv.get("base_url") or (settings.ollama_url if settings else "http://localhost:11434"),
-            "model": lv.get("model") or (settings.llm_model if settings else "llama3.2"),
+            "label": lv_meta["label"],
+            "role_badge": lv_meta.get("role_badge", ""),
+            "api_key": "ollama",
+            "keyless_local": True,
+            "base_url": str(lv.get("base_url") or (settings.ollama_url if settings else lv_meta["default_base_url"])).strip(),
+            "model": str(lv.get("model") or (settings.llm_model if settings else lv_meta["default_model"])).strip(),
         }]
 
     priority = TASK_PROVIDER_PRIORITY.get(task_type, TASK_PROVIDER_PRIORITY["default"])
-    include_local = norm_mode == "auto"
-    skipped = skip_slots or set()
+    include_local = norm_mode in {"auto", "cloud", "gemini"}
 
     expanded: list[dict[str, Any]] = []
     for pid in priority:
-        if pid == "local_vault" and not include_local:
+        if pid == "local_vault":
+            if include_local:
+                expanded.extend(_local_vault_slots())
             continue
         prov = providers.get(pid) or {}
         if not prov.get("enabled", False):
             continue
-        base_url = str(prov.get("base_url") or PROVIDER_SLOTS[pid]["default_base_url"]).strip()
-        model = str(prov.get("model") or PROVIDER_SLOTS[pid]["default_model"]).strip()
-        if pid == "local_vault":
-            sid = "local_vault:0"
-            if sid in skipped or slot_resting_until(sid) > 0:
-                continue
-            expanded.append({
-                "slot_id": sid,
-                "provider": pid,
-                "label": PROVIDER_SLOTS[pid]["label"],
-                "api_key": "",
-                "base_url": base_url,
-                "model": model,
-            })
-            continue
+        meta = PROVIDER_SLOTS[pid]
+        base_url = str(prov.get("base_url") or meta["default_base_url"]).strip()
+        model = str(prov.get("model") or meta["default_model"]).strip()
         keys = prov.get("keys") or []
         for idx, entry in enumerate(keys):
             if not entry.get("enabled", True):
@@ -375,8 +442,10 @@ def select_candidate_slots(
             expanded.append({
                 "slot_id": sid,
                 "provider": pid,
-                "label": str(entry.get("label") or f"{PROVIDER_SLOTS[pid]['label']} #{idx + 1}"),
+                "label": str(entry.get("label") or f"{meta['label']} #{idx + 1}"),
+                "role_badge": meta.get("role_badge", ""),
                 "api_key": api_key,
+                "keyless_local": False,
                 "base_url": base_url,
                 "model": model,
             })
@@ -388,7 +457,9 @@ def select_candidate_slots(
                     "slot_id": sid,
                     "provider": "cloud_primary",
                     "label": "Turbo Cloud Slot A Key #1",
+                    "role_badge": meta.get("role_badge", ""),
                     "api_key": settings.gemini_api_key,
+                    "keyless_local": False,
                     "base_url": base_url,
                     "model": settings.gemini_model or model,
                 })
@@ -397,6 +468,26 @@ def select_candidate_slots(
         for idx, slot in enumerate(expanded):
             if slot["slot_id"] == target_slot_id:
                 return [slot, *expanded[:idx], *expanded[idx + 1 :]]
+        # Honor an explicitly approved slot outside the normal tier priority if requested
+        target_pid = target_slot_id.split(":", 1)[0]
+        prov = providers.get(target_pid) or {}
+        meta = PROVIDER_SLOTS.get(target_pid)
+        if meta:
+            for idx, entry in enumerate(prov.get("keys") or []):
+                sid = str(entry.get("id") or f"{target_pid}:{idx}")
+                api_key = str(entry.get("api_key") or "").strip()
+                if sid == target_slot_id and api_key and entry.get("enabled", True):
+                    explicit = {
+                        "slot_id": sid,
+                        "provider": target_pid,
+                        "label": str(entry.get("label") or f"{meta['label']} #{idx + 1}"),
+                        "role_badge": meta.get("role_badge", ""),
+                        "api_key": api_key,
+                        "keyless_local": False,
+                        "base_url": str(prov.get("base_url") or meta["default_base_url"]).strip(),
+                        "model": str(prov.get("model") or meta["default_model"]).strip(),
+                    }
+                    return [explicit, *expanded]
     return expanded
 
 
@@ -432,13 +523,27 @@ def router_status(settings: Settings, vault: dict | None = None) -> dict[str, An
         prov = providers.get(pid) or {}
         if pid == "local_vault":
             if prov.get("enabled", True):
-                slot_rows.append({
-                    "slot_id": "local_vault:0",
-                    "provider": pid,
-                    "label": meta["label"],
-                    "resting": slot_rests.get("local_vault:0"),
-                    "calls_today": counts.get("slot:local_vault:0", 0),
-                })
+                lv_keys = [e for e in (prov.get("keys") or []) if e.get("enabled", True) and str(e.get("api_key") or "").strip()]
+                if lv_keys:
+                    for idx, entry in enumerate(lv_keys):
+                        sid = str(entry.get("id") or f"{pid}:{idx}")
+                        slot_rows.append({
+                            "slot_id": sid,
+                            "provider": pid,
+                            "label": str(entry.get("label") or f"{meta['label']} Key #{idx + 1}"),
+                            "role_badge": meta.get("role_badge", ""),
+                            "resting": slot_rests.get(sid),
+                            "calls_today": counts.get(f"slot:{sid}", counts.get(sid, 0)),
+                        })
+                else:
+                    slot_rows.append({
+                        "slot_id": "local_vault:0",
+                        "provider": pid,
+                        "label": meta["label"],
+                        "role_badge": meta.get("role_badge", ""),
+                        "resting": slot_rests.get("local_vault:0"),
+                        "calls_today": counts.get("slot:local_vault:0", 0),
+                    })
             continue
         for idx, entry in enumerate(prov.get("keys") or []):
             if not entry.get("enabled", True):
@@ -448,6 +553,7 @@ def router_status(settings: Settings, vault: dict | None = None) -> dict[str, An
                 "slot_id": sid,
                 "provider": pid,
                 "label": str(entry.get("label") or f"{meta['label']} #{idx + 1}"),
+                "role_badge": meta.get("role_badge", ""),
                 "resting": slot_rests.get(sid),
                 "calls_today": counts.get(f"slot:{sid}", counts.get(sid, 0)),
             })
@@ -458,7 +564,7 @@ def router_status(settings: Settings, vault: dict | None = None) -> dict[str, An
             for i, m in enumerate(models)
         ],
         "slots": slot_rows,
-        "auto_failover": bool(resolved_vault.get("auto_failover", False)),
+        "auto_failover": bool(resolved_vault.get("auto_failover", True)),
         "active_tiers": sum(1 for m in models if m not in rests),
         "resting_tiers": len(rests) + len(slot_rests),
         "next_daily_reset_ist": ist_reset_label(),

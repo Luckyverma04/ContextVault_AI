@@ -129,22 +129,33 @@ def build_prompt(
     hits: Sequence[Hit],
     history: Sequence[dict] | None = None,
     language: str | None = None,
+    *,
+    max_context_chars: int = 28000,
+    max_history_turns: int = 6,
 ) -> str:
     # The location (time range / page) comes from OUR database record, never from the model.
     # It is shown in each excerpt header so the model can quote it when the user asks "when" / "where".
     lines = []
+    used_chars = 0
     for i, h in enumerate(hits, start=1):
         src = _to_source(i, h)
-        lines.append(
+        chunk_text = str(h.record["text"] or "")
+        entry = (
             f'[{i}] (source: "{src.title}", type: {src.source_type}, location: {src.location_label}, score: {h.score:.2f})\n'
-            f'{h.record["text"]}'
+            f'{chunk_text}'
         )
+        if lines and used_chars + len(entry) > max_context_chars:
+            remaining = max(0, max_context_chars - used_chars)
+            if remaining < 240:
+                break
+            entry = entry[:remaining - 3] + "..."
+        lines.append(entry)
+        used_chars += len(entry)
     excerpts = "\n\n".join(lines)
-    history_block = _format_history(history)
+    history_block = _format_history(history, max_turns=max_history_turns, max_chars=900 if max_history_turns <= 3 else 1800)
     lang_rule = f"\n- Language Preference: {language_instruction(language)}" if language else ""
     return f"""<system_rules>
 {SYSTEM_INSTRUCTIONS}{lang_rule}
-</system_rules>
 </system_rules>
 
 {history_block}<excerpts>
@@ -200,9 +211,19 @@ def answer_question(
         # Nothing relevant: say so without calling the LLM (cheaper, and it cannot hallucinate).
         return AnswerResult(answer=NOT_FOUND, grounded=False)
 
-    raw = generate_fn(build_prompt(question, hits, history=history, language=language), settings)
-    answer, cited = sanitize_citations(raw, len(hits))
-    retrieved = [_to_source(i, h) for i, h in enumerate(hits, start=1)]
+    budget = llm.token_budget_for_task("qa", settings=settings)
+    selected_hits = list(hits)[: int(budget["max_chunks"])] if budget.get("compact") else list(hits)
+    prompt = build_prompt(
+        question,
+        selected_hits,
+        history=history,
+        language=language,
+        max_context_chars=int(budget["max_context_chars"]),
+        max_history_turns=int(budget["max_history_turns"]),
+    )
+    raw = generate_fn(prompt, settings)
+    answer, cited = sanitize_citations(raw, len(selected_hits))
+    retrieved = [_to_source(i, h) for i, h in enumerate(selected_hits, start=1)]
     return AnswerResult(
         answer=answer,
         sources=[retrieved[ref - 1] for ref in cited],

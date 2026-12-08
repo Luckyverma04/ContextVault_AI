@@ -291,7 +291,7 @@ def _has_any_cloud_key(settings: Settings, session: Session | None = None) -> bo
     if settings.gemini_api_key:
         return True
     vault = load_provider_vault(session, settings)
-    for pid in ("cloud_primary", "fast_edge", "backup_router", "deep_neural"):
+    for pid in ("cloud_primary", "fast_edge", "backup_router", "deep_neural", "local_vault"):
         prov = (vault.get("providers") or {}).get(pid) or {}
         if prov.get("enabled") and any(k.get("enabled", True) and k.get("api_key") for k in (prov.get("keys") or [])):
             return True
@@ -310,12 +310,24 @@ def _llm_policy(
     target_slot_id = getattr(payload, "target_slot_id", None) if payload is not None else None
     return llm.failover_policy_context(
         permission_gated=True,
-        auto_failover=bool(vault.get("auto_failover", False)),
+        auto_failover=bool(vault.get("auto_failover", True)),
         approved_fallback=approved_fallback,
         target_slot_id=target_slot_id,
         task_type=task_type,
         vault=vault,
     )
+
+
+def _with_dispatch_meta(data: dict[str, object]) -> dict[str, object]:
+    """Attach white-labeled engine_used / failover_recovered metadata when populated."""
+    info = llm.get_last_dispatch_info()
+    if not info.get("engine_used"):
+        return data
+    return {
+        **data,
+        "engine_used": info["engine_used"],
+        "failover_recovered": bool(info.get("failover_recovered", False)),
+    }
 
 
 def _resolve_gen_settings(settings: Settings, mode: str | None, session: Session | None = None) -> Settings:
@@ -787,7 +799,7 @@ def evaluate_viva(
         metadata={"score": evaluation["score"], "verdict": evaluation["verdict"]},
     )
     session.commit()
-    return {**evaluation, "progress": progress}
+    return _with_dispatch_meta({**evaluation, "progress": progress})
 
 
 @app.post("/documents/{file_id}/study-kit/weak-spot-drill")
@@ -1521,13 +1533,13 @@ def admin_me(user: Annotated[User, Depends(require_admin)]) -> dict[str, object]
 
 
 _SLOT_DISPLAY_DEFAULTS: dict[str, tuple[str, str]] = {
-    "cloud_primary": ("neural-studio-v2", "cloud://primary-engine"),
-    "fast_edge": ("edge-fast-70b", "cloud://fast-edge-engine"),
+    "cloud_primary": ("neural-studio-v2", "cloud://primary-upload-only"),
+    "fast_edge": ("edge-oss-20b", "cloud://fast-edge-live"),
     "backup_router": ("router-balanced-pool", "cloud://backup-router"),
     "deep_neural": ("deep-reasoner-v1", "cloud://deep-neural-engine"),
-    "local_vault": ("local-vault-8b", "local://offline-vault"),
+    "local_vault": ("vault-qwen-7b", "vault://local-or-cloud-backup"),
 }
-_VENDOR_SUBSTRINGS = ("gemini", "groq", "openrouter", "deepseek", "ollama", "googleapis")
+_VENDOR_SUBSTRINGS = ("gemini", "groq", "openrouter", "deepseek", "ollama", "googleapis", "openai")
 
 
 def _provider_slots_public_view(vault: dict) -> list[dict[str, object]]:
@@ -1553,11 +1565,13 @@ def _provider_slots_public_view(vault: dict) -> list[dict[str, object]]:
         out.append({
             "id": pid,
             "label": meta["label"],
+            "role_badge": meta.get("role_badge", ""),
             "description": meta["description"],
             "enabled": bool(prov.get("enabled", False)),
             "model": display_model,
             "base_url": display_url,
             "keys": masked_keys,
+            "keyless_local_ready": (pid == "local_vault" and model_router.is_local_endpoint_url(raw_url) and len(masked_keys) == 0),
         })
     return out
 
@@ -1588,7 +1602,7 @@ def _admin_ai_config_payload(settings: Settings, session: Session | None = None)
         "top_k": settings.top_k,
         "min_score": settings.min_score,
         "daily_limit": limit,
-        "auto_failover": bool(vault.get("auto_failover", False)),
+        "auto_failover": bool(vault.get("auto_failover", True)),
         "allow_video_default": bool(vault.get("allow_video_default", False)),
         "provider_slots": _provider_slots_public_view(vault),
         "router_status": model_router.router_status(settings, vault),
@@ -1830,14 +1844,41 @@ def test_admin_ai_config(
     fallback_key = next((k.get("api_key") for k in (prov.get("keys") or []) if k.get("enabled", True) and k.get("api_key")), None)
     candidate = ((payload.cloud_api_key if payload is not None else None) or fallback_key or (settings.gemini_api_key if pid == "cloud_primary" else "") or "").strip()
     if pid == "local_vault":
-        base_url = (payload.base_url if payload else None) or prov.get("base_url") or settings.ollama_url
+        base_url = str((payload.base_url if payload else None) or prov.get("base_url") or PROVIDER_SLOTS["local_vault"]["default_base_url"]).strip()
+        model = str((payload.model if payload else None) or prov.get("model") or PROVIDER_SLOTS["local_vault"]["default_model"]).strip()
+        if candidate or not model_router.is_local_endpoint_url(base_url):
+            if not candidate:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="An API key is required for a remote backup endpoint.",
+                )
+            try:
+                return openai_compat.test_key(
+                    base_url=base_url,
+                    api_key=candidate,
+                    model=model,
+                    slot_id="local_vault:test",
+                    slot_label=PROVIDER_SLOTS["local_vault"]["label"],
+                )
+            except GeminiError as exc:
+                raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=llm.sanitize_error_message(exc)) from None
         try:
-            import requests as _req
-            resp = _req.get(f"{str(base_url).rstrip('/')}/api/tags", timeout=5.0)
-            if resp.status_code < 400:
-                return {"ok": True, "message": "Local Vault Engine connected and verified."}
-            return {"ok": False, "message": f"Local Vault Engine returned HTTP {resp.status_code}."}
+            return openai_compat.test_key(
+                base_url=base_url,
+                api_key="ollama",
+                model=model,
+                slot_id="local_vault:0",
+                slot_label=PROVIDER_SLOTS["local_vault"]["label"],
+            )
         except Exception as exc:
+            try:
+                import requests as _req
+                root_url = str(base_url).rstrip("/").removesuffix("/v1")
+                resp = _req.get(f"{root_url}/api/tags", timeout=5.0)
+                if resp.status_code < 400:
+                    return {"ok": True, "message": "Local Vault Engine connected and verified (No-Key Local Mode)."}
+            except Exception:
+                pass
             return {"ok": False, "message": f"Local Vault Engine offline: {llm.sanitize_error_message(exc)}"}
     if not candidate:
         raise HTTPException(
@@ -1913,7 +1954,7 @@ def get_ai_config(
         "embed_mode": "cloud" if settings.embed_provider == "gemini" else "local",
         "top_k": settings.top_k,
         "min_score": settings.min_score,
-        "auto_failover": bool(vault.get("auto_failover", False)),
+        "auto_failover": bool(vault.get("auto_failover", True)),
         "allow_video_default": bool(vault.get("allow_video_default", False)),
     }
 
@@ -1957,7 +1998,7 @@ def start_audio_interview_endpoint(
         raise HTTPException(status_code=503, detail=llm.sanitize_error_message(exc)) from None
     _record_usage_start(session, user, "audio_interview", document.file_id)
     session.commit()
-    return result
+    return _with_dispatch_meta(result)
 
 
 @app.post("/documents/{file_id}/interview/audio/prefetch")
@@ -1972,7 +2013,7 @@ def prefetch_audio_interview_endpoint(
     gen_settings = _resolve_gen_settings(settings, payload.mode, session)
     try:
         with _llm_policy(session, gen_settings, task_type="audio_interview", payload=payload):
-            return interview.prefetch_next_audio_question(
+            return _with_dispatch_meta(interview.prefetch_next_audio_question(
                 session,
                 document,
                 current_question=payload.current_question,
@@ -1984,7 +2025,7 @@ def prefetch_audio_interview_endpoint(
                 difficulty=payload.difficulty,
                 language=payload.language or "auto",
                 settings=gen_settings,
-            )
+            ))
     except FailoverPermissionRequiredError:
         raise
     except (OllamaError, GeminiError) as exc:
@@ -2004,7 +2045,7 @@ def audio_interview_turn_endpoint(
     gen_settings = _resolve_gen_settings(settings, payload.mode, session)
     try:
         with _llm_policy(session, gen_settings, task_type="audio_interview", payload=payload):
-            return interview.evaluate_audio_interview_turn(
+            return _with_dispatch_meta(interview.evaluate_audio_interview_turn(
                 session,
                 document,
                 question=payload.question,
@@ -2017,7 +2058,7 @@ def audio_interview_turn_endpoint(
                 language=payload.language or "auto",
                 eval_only=payload.eval_only,
                 settings=gen_settings,
-            )
+            ))
     except FailoverPermissionRequiredError:
         raise
     except ValueError as exc:
@@ -2081,7 +2122,7 @@ def jd_questions_endpoint(
         raise HTTPException(status_code=503, detail=llm.sanitize_error_message(exc)) from None
     _record_usage_start(session, user, "jd_questions", document.file_id)
     session.commit()
-    return result
+    return _with_dispatch_meta(result)
 
 
 @app.post("/documents/{file_id}/questions/ask-inside")
@@ -2096,7 +2137,7 @@ def ask_inside_question_endpoint(
     gen_settings = _resolve_gen_settings(settings, payload.mode, session)
     try:
         with _llm_policy(session, gen_settings, task_type="ask_inside", payload=payload):
-            return interview.ask_inside_question(
+            return _with_dispatch_meta(interview.ask_inside_question(
                 session,
                 document,
                 context_type=payload.context_type,
@@ -2106,7 +2147,7 @@ def ask_inside_question_endpoint(
                 user_answer=payload.user_answer,
                 language=payload.language or "auto",
                 settings=gen_settings,
-            )
+            ))
     except FailoverPermissionRequiredError:
         raise
     except ValueError as exc:
@@ -2327,13 +2368,8 @@ def _ask(conversation_id, payload, user, session, settings, *, generate=llm.gene
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Authenticated API requires PostgreSQL storage.")
 
     requested_mode = llm.normalize_mode_alias(getattr(payload, "mode", None))
-    if requested_mode in {"auto", "gemini", "ollama"} and requested_mode != settings.llm_provider:
-        if requested_mode == "gemini" and not settings.gemini_api_key:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Cloud AI Engine is not configured. Ask an administrator to add a Cloud AI API key.",
-            )
-        settings = dataclasses.replace(settings, llm_provider=requested_mode)
+    if requested_mode in {"auto", "gemini", "ollama"}:
+        settings = _resolve_gen_settings(settings, requested_mode, session)
 
     prior_rows = sorted(getattr(conversation, "messages", None) or [], key=lambda msg: msg.id)
     history = [{"role": msg.role, "content": msg.content} for msg in prior_rows]
@@ -2450,12 +2486,12 @@ def _ask(conversation_id, payload, user, session, settings, *, generate=llm.gene
             metadata={"grounded": result.grounded, "source_count": len(retrieved_sources), "cache_hit": cache_hit},
         )
         session.commit()
-        return {
+        return _with_dispatch_meta({
             "answer": result.answer,
             "grounded": result.grounded,
             "sources": cited_sources,
             "retrieved_sources": retrieved_sources,
-        }
+        })
     except FailoverPermissionRequiredError:
         session.rollback()
         raise

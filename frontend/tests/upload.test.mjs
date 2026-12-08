@@ -356,3 +356,27 @@ test('Phase 12: persistent vault status survives session clear and audio prefetc
   assert.ok(prefetched.question.length > 0);
   assert.match(prefetched.connection_rationale, /We bound pool_size/);
 });
+
+test('Phase 12 Part B: Pro 3-tier defaults, role badges, local backup optional key & zero vendor strings', async () => {
+  localStorage.removeItem('contextvault.mock.dashboard');
+  const cfg = await mockApi.adminAiConfig();
+  assert.equal(cfg.auto_failover, true);
+  const slots = cfg.provider_slots ?? [];
+  const primary = slots.find(s => s.id === 'cloud_primary');
+  const fastEdge = slots.find(s => s.id === 'fast_edge');
+  const localVault = slots.find(s => s.id === 'local_vault');
+  assert.equal(primary?.role_badge, 'Upload & Ingestion Only (Protected Quota)');
+  assert.equal(fastEdge?.role_badge, 'Primary Live Interview, Audio & Q&A Engine');
+  assert.equal(localVault?.role_badge, 'Automatic Zero-Downtime Backup Engine (Local / Cloud Key)');
+  assert.equal(localVault?.keyless_local_ready, true);
+  assert.equal(/gemini|groq|openrouter|deepseek|ollama/i.test(JSON.stringify(cfg)), false);
+
+  const withLocalCloudKey = await mockApi.updateAdminAiConfig({
+    provider_updates: {
+      local_vault: { add_key: 'sk-backup-cloud-9999', add_key_label: 'Backup Cloud Key' },
+    },
+  });
+  const updatedLocal = (withLocalCloudKey.provider_slots ?? []).find(s => s.id === 'local_vault');
+  assert.equal(updatedLocal?.keys.length, 1);
+  assert.equal(updatedLocal?.keyless_local_ready, false);
+});

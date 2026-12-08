@@ -129,13 +129,20 @@ def start_audio_interview(
     generate_json_fn: Callable[..., dict] = llm.generate_json,
 ) -> dict[str, Any]:
     """Generate the opening progressive technical question for the AI Audio Interviewer."""
-    chunks = select_study_chunks(_load_document_chunks(session, document) if session is not None else [], max_chars=14000, max_chunks=14)
+    budget = llm.token_budget_for_task("audio_interview", settings=settings)
+    compact = bool(budget.get("compact"))
+    chunks = select_study_chunks(
+        _load_document_chunks(session, document) if session is not None else [],
+        max_chars=9500 if compact else 14000,
+        max_chunks=int(budget["max_chunks"]) if compact else 14,
+    )
     profile = extract_tech_profile(session, document)
     chosen_tags = [str(t).strip() for t in (tech_tags or profile["suggested_tags"]) if str(t).strip()][:10]
     excerpts, ref_map = _format_excerpts(document.name, chunks)
     tags_text = ", ".join(chosen_tags) if chosen_tags else "General concepts & engineering depth from the uploaded material"
     role_line = f'Target Role / Focus: "{role_focus.strip()}"\n' if (role_focus or "").strip() else ""
-    jd_block = f"<optional_jd>\n{jd_text.strip()[:3000]}\n</optional_jd>\n" if (jd_text or "").strip() else ""
+    jd_cap = 1500 if compact else 3000
+    jd_block = f"<optional_jd>\n{jd_text.strip()[:jd_cap]}\n</optional_jd>\n" if (jd_text or "").strip() else ""
 
     prompt = f"""<system_rules>
 You are ContextVault Voice Interviewer, a sharp, supportive senior technical interviewer conducting a realistic voice interview.
@@ -164,7 +171,7 @@ Target Tech Languages/Stack: {tags_text}
 {excerpts}
 </excerpts>"""
     gen_settings = dataclasses.replace(settings, llm_temperature=0.2)
-    raw = generate_json_fn(prompt, gen_settings, max_output_tokens=1500)
+    raw = generate_json_fn(prompt, gen_settings, max_output_tokens=900 if compact else 1500)
     if not isinstance(raw, dict):
         raw = {}
     cite = _resolve_citation(raw.get("ref"), ref_map) or (dict(ref_map[1]) if 1 in ref_map else None)
@@ -195,13 +202,22 @@ def prefetch_next_audio_question(
     generate_json_fn: Callable[..., dict] = llm.generate_json,
 ) -> dict[str, Any]:
     """Asynchronously prefetch the next connected follow-up question while the user reads/answers."""
+    budget = llm.token_budget_for_task("audio_prefetch", settings=settings)
+    compact = bool(budget.get("compact"))
     all_chunks = _load_document_chunks(session, document) if session is not None else []
     query = f"{current_question} {last_user_answer} {' '.join(tech_tags or [])}"
-    chunks = _select_relevant_chunks(all_chunks, query, max_chunks=8, max_chars=9000) or select_study_chunks(all_chunks, max_chunks=8, max_chars=9000)
+    chunks = _select_relevant_chunks(
+        all_chunks,
+        query,
+        max_chunks=5 if compact else 8,
+        max_chars=7500 if compact else 9000,
+    ) or select_study_chunks(all_chunks, max_chunks=5 if compact else 8, max_chars=7500 if compact else 9000)
     excerpts, ref_map = _format_excerpts(document.name, chunks)
     tags_text = ", ".join(tech_tags or []) or "Core engineering & resume projects"
-    prior_turns = "\n".join(f"Q: {t.get('question', '')}\nA: {t.get('answer', '')}" for t in (history or [])[-4:])
-    jd_block = f"<optional_jd>\n{jd_text.strip()[:2500]}\n</optional_jd>\n" if (jd_text or "").strip() else ""
+    hist_count = int(budget["max_history_turns"]) if compact else 4
+    prior_turns = "\n".join(f"Q: {t.get('question', '')}\nA: {t.get('answer', '')}" for t in (history or [])[-hist_count:])
+    jd_cap = 1200 if compact else 2500
+    jd_block = f"<optional_jd>\n{jd_text.strip()[:jd_cap]}\n</optional_jd>\n" if (jd_text or "").strip() else ""
     last_ctx = (
         f"Previous Question: {current_question.strip()}\n"
         + (f"Candidate Answer: {last_user_answer.strip()[:1200]}\n" if last_user_answer.strip() else "")
@@ -242,7 +258,7 @@ Rules:
 {excerpts}
 </excerpts>"""
     gen_settings = dataclasses.replace(settings, llm_temperature=0.2)
-    raw = generate_json_fn(prompt, gen_settings, max_output_tokens=1200)
+    raw = generate_json_fn(prompt, gen_settings, max_output_tokens=850 if compact else 1200)
     if not isinstance(raw, dict):
         raw = {}
     cite = _resolve_citation(raw.get("ref"), ref_map) or (dict(ref_map[1]) if 1 in ref_map else None)
@@ -276,13 +292,22 @@ def evaluate_audio_interview_turn(
     """Grade the candidate's audio/typed answer and produce a dynamic connected follow-up interview question."""
     if not question.strip() or not user_answer.strip():
         raise ValueError("Interview question and user answer must not be empty.")
+    budget = llm.token_budget_for_task("audio_interview", settings=settings)
+    compact = bool(budget.get("compact"))
     all_chunks = _load_document_chunks(session, document) if session is not None else []
-    chunks = _select_relevant_chunks(all_chunks, f"{question} {user_answer} {' '.join(tech_tags or [])}", max_chunks=8, max_chars=10000)
+    chunks = _select_relevant_chunks(
+        all_chunks,
+        f"{question} {user_answer} {' '.join(tech_tags or [])}",
+        max_chunks=int(budget["max_chunks"]) if compact else 8,
+        max_chars=8500 if compact else 10000,
+    )
     excerpts, ref_map = _format_excerpts(document.name, chunks)
     expected_block = "\n".join(f"- {p}" for p in (expected_points or [])) or "- Technical accuracy, depth, and grounding"
     tags_text = ", ".join(tech_tags or []) or "Core domain concepts"
-    prior_turns = "\n".join(f"Q: {t.get('question', '')}\nA: {t.get('answer', '')}" for t in (history or [])[-4:])
-    jd_block = f"<optional_jd>\n{jd_text.strip()[:2000]}\n</optional_jd>\n" if (jd_text or "").strip() else ""
+    hist_count = int(budget["max_history_turns"]) if compact else 4
+    prior_turns = "\n".join(f"Q: {t.get('question', '')}\nA: {t.get('answer', '')}" for t in (history or [])[-hist_count:])
+    jd_cap = 1200 if compact else 2000
+    jd_block = f"<optional_jd>\n{jd_text.strip()[:jd_cap]}\n</optional_jd>\n" if (jd_text or "").strip() else ""
 
     followup_rule = (
         "- Evaluation only requested; leave next_question brief."
@@ -334,7 +359,7 @@ Rules:
 {excerpts}
 </excerpts>"""
     gen_settings = dataclasses.replace(settings, llm_temperature=0.15)
-    raw = generate_json_fn(prompt, gen_settings, max_output_tokens=2048)
+    raw = generate_json_fn(prompt, gen_settings, max_output_tokens=950 if compact else 2048)
     if not isinstance(raw, dict):
         raw = {}
     try:
@@ -411,14 +436,22 @@ def generate_jd_questions(
     generate_json_fn: Callable[..., dict] = llm.generate_json,
 ) -> dict[str, Any]:
     """Parse a Job Description against Resume/Study Document chunks into matched/gap interview questions."""
+    budget = llm.token_budget_for_task("jd_questions", settings=settings)
+    compact = bool(budget.get("compact"))
     cleaned_jd = (jd_text or "").strip()
     if len(cleaned_jd) < 20:
         raise ValueError("Please paste or upload a Job Description (at least 20 characters).")
-    if len(cleaned_jd) > 20000:
-        cleaned_jd = cleaned_jd[:20000]
+    jd_limit = 4500 if compact else 20000
+    if len(cleaned_jd) > jd_limit:
+        cleaned_jd = cleaned_jd[:jd_limit]
 
     all_chunks = _load_document_chunks(session, document) if session is not None else []
-    chunks = _select_relevant_chunks(all_chunks, cleaned_jd, max_chunks=14, max_chars=14000) or select_study_chunks(all_chunks, max_chunks=12, max_chars=12000)
+    chunks = _select_relevant_chunks(
+        all_chunks,
+        cleaned_jd,
+        max_chunks=int(budget["max_chunks"]) if compact else 14,
+        max_chars=8500 if compact else 14000,
+    ) or select_study_chunks(all_chunks, max_chunks=int(budget["max_chunks"]) if compact else 12, max_chars=8500 if compact else 12000)
     excerpts, ref_map = _format_excerpts(document.name, chunks)
 
     prompt = f"""<system_rules>
@@ -459,7 +492,7 @@ Target: generate 6 to 8 high-signal questions spanning matched skills, gap probe
 {excerpts}
 </excerpts>"""
     gen_settings = dataclasses.replace(settings, llm_temperature=0.15)
-    raw = generate_json_fn(prompt, gen_settings, max_output_tokens=4096)
+    raw = generate_json_fn(prompt, gen_settings, max_output_tokens=1400 if compact else 4096)
     if not isinstance(raw, dict):
         raw = {}
 
@@ -513,8 +546,15 @@ def ask_inside_question(
     """Answer a scoped follow-up question right inside a specific Quiz, Viva, JD, or Audio question card."""
     if not question_text.strip() or not user_follow_up.strip():
         raise ValueError("Both the active question context and your follow-up question are required.")
+    budget = llm.token_budget_for_task("ask_inside", settings=settings)
+    compact = bool(budget.get("compact"))
     all_chunks = _load_document_chunks(session, document) if session is not None else []
-    chunks = _select_relevant_chunks(all_chunks, f"{question_text} {user_follow_up}", max_chunks=6, max_chars=8000)
+    chunks = _select_relevant_chunks(
+        all_chunks,
+        f"{question_text} {user_follow_up}",
+        max_chunks=5 if compact else 6,
+        max_chars=6500 if compact else 8000,
+    )
     excerpts, ref_map = _format_excerpts(document.name, chunks)
 
     prompt = f"""<system_rules>
@@ -547,7 +587,7 @@ Question: {question_text.strip()}
 {excerpts}
 </excerpts>"""
     gen_settings = dataclasses.replace(settings, llm_temperature=0.15)
-    raw = generate_json_fn(prompt, gen_settings, max_output_tokens=1500)
+    raw = generate_json_fn(prompt, gen_settings, max_output_tokens=900 if compact else 1500)
     if not isinstance(raw, dict):
         raw = {}
     ans_raw = str(raw.get("answer") or "").strip() or "I could not find more details for that cross-question in the current excerpts."

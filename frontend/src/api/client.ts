@@ -13,10 +13,12 @@ export type ProviderSlotKeyInfo = {
 export type ProviderSlotConfig = {
   id: string;
   label: string;
+  role_badge?: string;
   description: string;
   enabled: boolean;
   model: string;
   base_url: string;
+  keyless_local_ready?: boolean;
   keys: ProviderSlotKeyInfo[];
 };
 
@@ -58,7 +60,7 @@ export type Profile = { id: string; email: string; is_admin: boolean; role?: 'AD
 export type Conversation = { id: string; title: string };
 export type Source = { ref: number; title: string; file_id: string; score: number; start?: number; end?: number; source_type?: string; locator_label?: string };
 export type Message = { id: number; role: string; content: string; citations: Source[] };
-export type Answer = { answer: string; grounded: boolean; sources: Source[]; retrieved_sources: Source[] };
+export type Answer = { answer: string; grounded: boolean; sources: Source[]; retrieved_sources: Source[]; engine_used?: string; failover_recovered?: boolean };
 export type AiConfig = {
   mode: 'cloud' | 'local' | 'hybrid';
   active_engine: 'cloud' | 'local';
@@ -122,6 +124,8 @@ export type AudioInterviewStartResponse = {
   connection_rationale?: string;
   tech_tags: string[];
   citation?: Source | null;
+  engine_used?: string;
+  failover_recovered?: boolean;
 };
 
 export type AudioInterviewPrefetchResponse = {
@@ -131,6 +135,8 @@ export type AudioInterviewPrefetchResponse = {
   interviewer_note: string;
   connection_rationale: string;
   citation?: Source | null;
+  engine_used?: string;
+  failover_recovered?: boolean;
 };
 
 export type AudioInterviewTurnResponse = {
@@ -145,6 +151,8 @@ export type AudioInterviewTurnResponse = {
   next_focus_tag: string;
   next_expected_points: string[];
   next_citation?: Source | null;
+  engine_used?: string;
+  failover_recovered?: boolean;
 };
 
 export type JdQuestionItem = {
@@ -163,12 +171,16 @@ export type JdQuestionsResponse = {
   matched_skills: string[];
   skill_gaps: string[];
   questions: JdQuestionItem[];
+  engine_used?: string;
+  failover_recovered?: boolean;
 };
 
 export type AskInsideResponse = {
   answer: string;
   suggested_follow_ups: string[];
   citations: Source[];
+  engine_used?: string;
+  failover_recovered?: boolean;
 };
 export type UsageQuotaSummary = {
   limit: number;
