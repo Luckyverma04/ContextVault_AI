@@ -1,10 +1,12 @@
 import type {
-  AdminAiConfig, AiConfig, AnalyticsSummary, Conversation, DocumentShareEntry, DocumentSharesResponse, Message, NotificationsFeed, StudyDeck, StudyDeckCreateRequest, StudyKit, StudyKitResponse, StudyProgress, UploadJob, VivaEvaluateRequest, VivaEvaluation, WeakSpotDrillResponse,
+  AdminAiConfig, AiConfig, AnalyticsSummary, AskInsideResponse, AudioInterviewStartResponse, AudioInterviewTurnResponse, Conversation, DocumentShareEntry, DocumentSharesResponse, DocumentTechProfile, JdQuestionsResponse, Message, NotificationsFeed, ProviderSlotConfig, StudyDeck, StudyDeckCreateRequest, StudyKit, StudyKitResponse, StudyLanguage, StudyProgress, UploadJob, VivaEvaluateRequest, VivaEvaluation, WeakSpotDrillResponse,
 } from './client';
 import { buildAnkiCsv, buildStudyKitMarkdown } from '../utils/exportUtils.ts';
 
 type MockJob = UploadJob & { completed?: number; mode?: string };
 type MockConversation = Conversation & { messages: Message[] };
+type MockProviderKey = { id: string; label: string; rawKey: string; enabled: boolean };
+type MockProviderSlot = { id: string; label: string; description: string; enabled: boolean; model: string; base_url: string; keys: MockProviderKey[] };
 type State = {
   jobs: MockJob[];
   conversations: MockConversation[];
@@ -12,24 +14,85 @@ type State = {
   decks: StudyDeck[];
   adminKey?: string | null;
   dailyLimit?: number;
+  autoFailover?: boolean;
+  allowVideoDefault?: boolean;
+  providerSlots?: MockProviderSlot[];
   shares?: Record<string, { link_access?: 'viewer' | 'editor' | null; list: DocumentShareEntry[] }>;
 };
 const key = 'contextvault.mock.dashboard';
 
+const DEFAULT_MOCK_SLOTS = (primaryKey: string | null): MockProviderSlot[] => [
+  {
+    id: 'cloud_primary',
+    label: 'Turbo Cloud Slot A',
+    description: 'High-context study kit, multimodal & deep reasoning engine',
+    enabled: true,
+    model: 'neural-studio-v2',
+    base_url: 'https://cloud.contextvault.invalid/v1',
+    keys: primaryKey ? [{ id: 'cloud_primary:0', label: 'Turbo Cloud Slot A Key #1', rawKey: primaryKey, enabled: true }] : [],
+  },
+  {
+    id: 'fast_edge',
+    label: 'Fast Edge Engine',
+    description: 'Ultra-fast quiz, chat, Ask-Inside & live audio STT engine',
+    enabled: false,
+    model: 'edge-70b-fast',
+    base_url: 'https://edge.contextvault.invalid/v1',
+    keys: [],
+  },
+  {
+    id: 'backup_router',
+    label: 'Backup Cloud Router',
+    description: 'Multi-model resilient backup routing pool',
+    enabled: false,
+    model: 'router-balanced-v1',
+    base_url: 'https://router.contextvault.invalid/v1',
+    keys: [],
+  },
+  {
+    id: 'deep_neural',
+    label: 'Deep Neural Engine',
+    description: 'Deep-reasoning & cost-efficient technical interview backup',
+    enabled: false,
+    model: 'deep-reasoner-v1',
+    base_url: 'https://deep.contextvault.invalid/v1',
+    keys: [],
+  },
+  {
+    id: 'local_vault',
+    label: 'Local Vault Engine',
+    description: '100% offline private local model endpoint',
+    enabled: true,
+    model: 'local-vault-8b',
+    base_url: 'http://localhost:11434',
+    keys: [],
+  },
+];
+
 function load(): State {
   try {
     const parsed = JSON.parse(localStorage.getItem(key) || 'null');
+    const adminKey = parsed && Object.prototype.hasOwnProperty.call(parsed, 'adminKey') ? parsed.adminKey : 'demo-cloud-key-9842';
     return {
       jobs: parsed?.jobs ?? [],
       conversations: parsed?.conversations ?? [],
       progress: parsed?.progress ?? {},
       decks: parsed?.decks ?? [],
-      adminKey: parsed && Object.prototype.hasOwnProperty.call(parsed, 'adminKey') ? parsed.adminKey : 'demo-cloud-key-9842',
+      adminKey,
       dailyLimit: typeof parsed?.dailyLimit === 'number' ? parsed.dailyLimit : 20,
+      autoFailover: Boolean(parsed?.autoFailover ?? false),
+      allowVideoDefault: Boolean(parsed?.allowVideoDefault ?? false),
+      providerSlots: parsed?.providerSlots ?? DEFAULT_MOCK_SLOTS(adminKey),
       shares: parsed?.shares ?? {},
     };
   } catch {
-    return { jobs: [], conversations: [], progress: {}, decks: [], adminKey: 'demo-cloud-key-9842', dailyLimit: 20, shares: {} };
+    return {
+      jobs: [], conversations: [], progress: {}, decks: [],
+      adminKey: 'demo-cloud-key-9842', dailyLimit: 20,
+      autoFailover: false, allowVideoDefault: false,
+      providerSlots: DEFAULT_MOCK_SLOTS('demo-cloud-key-9842'),
+      shares: {},
+    };
   }
 }
 
@@ -131,7 +194,8 @@ function current(job: MockJob): UploadJob {
 
 export const mockApi = {
   aiConfig: async (): Promise<AiConfig> => {
-    const configured = Boolean(load().adminKey);
+    const s = load();
+    const configured = Boolean(s.adminKey);
     return {
       mode: 'hybrid',
       active_engine: configured ? 'cloud' : 'local',
@@ -142,23 +206,44 @@ export const mockApi = {
       embed_mode: 'local',
       top_k: 6,
       min_score: 0.3,
+      auto_failover: Boolean(s.autoFailover ?? false),
+      allow_video_default: Boolean(s.allowVideoDefault ?? false),
     };
   },
   adminAiConfig: async (): Promise<AdminAiConfig> => {
     const s = load();
     const raw = s.adminKey ?? '';
     const last4 = raw ? raw.slice(-4) : null;
+    const slots: ProviderSlotConfig[] = (s.providerSlots ?? DEFAULT_MOCK_SLOTS(raw)).map(slot => ({
+      id: slot.id,
+      label: slot.label,
+      description: slot.description,
+      enabled: slot.enabled,
+      model: slot.model,
+      base_url: slot.base_url,
+      keys: slot.keys.map((k, idx) => ({
+        id: `${slot.id}:${idx}`,
+        label: k.label,
+        masked_key: `Configured ••••${k.rawKey.slice(-4)}`,
+        key_last4: k.rawKey.slice(-4),
+        enabled: k.enabled,
+      })),
+    }));
+    const anyCloud = Boolean(raw) || slots.some(sl => sl.id !== 'local_vault' && sl.enabled && sl.keys.some(k => k.enabled));
     return {
-      cloud_configured: Boolean(raw),
+      cloud_configured: anyCloud,
       masked_key: raw ? `Configured ••••${last4}` : 'Not Configured',
       key_last4: last4,
-      active_engine: raw ? 'cloud' : 'local',
+      active_engine: anyCloud ? 'cloud' : 'local',
       cloud_engine_label: 'ContextVault Neural v2',
       local_engine_label: 'Local Vault v2',
       retrieval_label: 'Hybrid Vector + Keyword',
       top_k: 6,
       min_score: 0.3,
       daily_limit: s.dailyLimit ?? 20,
+      auto_failover: Boolean(s.autoFailover ?? false),
+      allow_video_default: Boolean(s.allowVideoDefault ?? false),
+      provider_slots: slots,
       router_status: {
         cascade: [
           { tier: 'Tier 1 Flash', calls_today: 4, resting: null },
@@ -170,11 +255,58 @@ export const mockApi = {
       },
     };
   },
-  updateAdminAiConfig: async (payload: { cloud_api_key?: string; clear_key?: boolean; test_connection?: boolean; daily_limit?: number }): Promise<AdminAiConfig> => {
+  updateAdminAiConfig: async (payload: {
+    cloud_api_key?: string;
+    clear_key?: boolean;
+    test_connection?: boolean;
+    daily_limit?: number;
+    auto_failover?: boolean;
+    allow_video_default?: boolean;
+    provider_updates?: Record<string, Record<string, unknown>>;
+  }): Promise<AdminAiConfig> => {
     const state = load();
-    if (payload.clear_key) state.adminKey = null;
-    else if (payload.cloud_api_key !== undefined) state.adminKey = payload.cloud_api_key.trim() || null;
+    state.providerSlots ??= DEFAULT_MOCK_SLOTS(state.adminKey ?? null);
+    if (payload.clear_key) {
+      state.adminKey = null;
+      const primary = state.providerSlots.find(s => s.id === 'cloud_primary');
+      if (primary) primary.keys = [];
+    } else if (payload.cloud_api_key !== undefined) {
+      state.adminKey = payload.cloud_api_key.trim() || null;
+      const primary = state.providerSlots.find(s => s.id === 'cloud_primary');
+      if (primary && state.adminKey) {
+        primary.enabled = true;
+        primary.keys = [{ id: 'cloud_primary:0', label: 'Turbo Cloud Slot A Key #1', rawKey: state.adminKey, enabled: true }];
+      }
+    }
     if (typeof payload.daily_limit === 'number') state.dailyLimit = Math.max(0, payload.daily_limit);
+    if (typeof payload.auto_failover === 'boolean') state.autoFailover = payload.auto_failover;
+    if (typeof payload.allow_video_default === 'boolean') state.allowVideoDefault = payload.allow_video_default;
+    if (payload.provider_updates) {
+      for (const [pid, upd] of Object.entries(payload.provider_updates)) {
+        const slot = state.providerSlots.find(s => s.id === pid);
+        if (!slot) continue;
+        if (typeof upd.enabled === 'boolean') slot.enabled = upd.enabled;
+        if (typeof upd.model === 'string' && upd.model.trim()) slot.model = upd.model.trim();
+        if (typeof upd.base_url === 'string' && upd.base_url.trim()) slot.base_url = upd.base_url.trim();
+        if (typeof upd.add_key === 'string' && upd.add_key.trim()) {
+          slot.enabled = true;
+          slot.keys.push({
+            id: `${pid}:${slot.keys.length}`,
+            label: typeof upd.add_key_label === 'string' && upd.add_key_label.trim() ? upd.add_key_label.trim() : `${slot.label} Key #${slot.keys.length + 1}`,
+            rawKey: upd.add_key.trim(),
+            enabled: true,
+          });
+        }
+        if (typeof upd.remove_key_id === 'string') {
+          slot.keys = slot.keys.filter((_, idx) => `${pid}:${idx}` !== upd.remove_key_id);
+        }
+        if (typeof upd.toggle_key_id === 'string') {
+          slot.keys = slot.keys.map((k, idx) => `${pid}:${idx}` === upd.toggle_key_id ? { ...k, enabled: !k.enabled } : k);
+        }
+        slot.keys = slot.keys.map((k, idx) => ({ ...k, id: `${pid}:${idx}` }));
+        if (pid === 'cloud_primary') state.adminKey = slot.keys.find(k => k.enabled)?.rawKey ?? null;
+      }
+    }
     save(state);
     const cfg = await mockApi.adminAiConfig();
     return {
@@ -264,8 +396,9 @@ export const mockApi = {
     save(state);
     return { file_id: id, link_access: role };
   },
-  testAdminAiConfig: async (cloud_api_key?: string) => {
-    const keyVal = (cloud_api_key ?? load().adminKey ?? '').trim();
+  testAdminAiConfig: async (input?: string | { cloud_api_key?: string; provider_id?: string }) => {
+    const rawKey = typeof input === 'string' ? input : input?.cloud_api_key;
+    const keyVal = (rawKey ?? load().adminKey ?? '').trim();
     if (!keyVal) throw new Error('No Cloud AI API key configured to test.');
     return { ok: true, message: 'Cloud AI Engine connected and verified (demo).' };
   },
@@ -558,10 +691,107 @@ export const mockApi = {
       progress: nextProgress,
     };
   },
+  techProfile: async (id: string): Promise<DocumentTechProfile> => {
+    const state = load();
+    const job = state.jobs.find(j => j.id === id);
+    return {
+      file_id: id,
+      document_name: job?.name ?? 'Resume / Notes',
+      languages: ['Python', 'TypeScript', 'SQL', 'JavaScript'],
+      frameworks: ['FastAPI', 'React', 'PostgreSQL', 'Docker'],
+      suggested_tags: ['Python', 'TypeScript', 'SQL', 'FastAPI', 'React', 'PostgreSQL'],
+      highlights: ['Built multi-provider RAG workspace with chunked resume indexing', 'Designed PostgreSQL pgvector hybrid retrieval pipeline'],
+    };
+  },
+  startAudioInterview: async (id: string, payload: { tech_tags?: string[]; language?: StudyLanguage }): Promise<AudioInterviewStartResponse> => {
+    const tags = payload.tech_tags?.length ? payload.tech_tags : ['Python', 'FastAPI'];
+    const langPrefix = payload.language === 'hinglish' ? '[Hinglish] ' : payload.language === 'hindi' ? '[Hindi] ' : '';
+    return {
+      question: `${langPrefix}Tell me how you designed ${tags[0]} & ${tags[1] ?? 'system reliability'} in your project, including key scaling trade-offs.`,
+      focus_tag: tags[0],
+      expected_points: ['Architecture rationale', 'Latency & concurrency choices', 'Error handling & observability'],
+      interviewer_note: 'Explain the concrete problem you solved, why you picked that stack, and any bottleneck you fixed.',
+      tech_tags: tags,
+      citation: { ref: 1, title: load().jobs.find(j => j.id === id)?.name ?? 'Document', file_id: id, score: 0.92, source_type: 'pdf', locator_label: 'p. 1' },
+    };
+  },
+  audioInterviewTurn: async (id: string, payload: { question: string; user_answer: string; tech_tags?: string[]; language?: StudyLanguage }): Promise<AudioInterviewTurnResponse> => {
+    await new Promise(resolve => setTimeout(resolve, 300));
+    const words = payload.user_answer.trim().split(/\s+/).length;
+    const score = words >= 18 ? 8 : words >= 8 ? 6 : 3;
+    const verdict = score >= 8 ? 'Strong' : score >= 5 ? 'Partial' : 'Needs Work';
+    const nextTag = payload.tech_tags?.[1] ?? payload.tech_tags?.[0] ?? 'Architecture';
+    const langPrefix = payload.language === 'hinglish' ? '[Hinglish] ' : payload.language === 'hindi' ? '[Hindi] ' : '';
+    return {
+      score,
+      verdict,
+      strengths: ['Clearly addressed core system behavior.'],
+      missed_points: score < 8 ? ['Add concrete latency numbers or failure-recovery edge cases.'] : [],
+      improved_answer: `${langPrefix}A strong response connects your ${nextTag} design choices directly to measurable outcomes [1].`,
+      citations: [{ ref: 1, title: load().jobs.find(j => j.id === id)?.name ?? 'Document', file_id: id, score: 0.9, source_type: 'pdf', locator_label: 'p. 1' }],
+      next_question: `${langPrefix}Following up on ${nextTag}: what happens when upstream traffic spikes 10x or a dependency times out?`,
+      next_focus_tag: nextTag,
+      next_expected_points: ['Backpressure / timeouts', 'Graceful degradation or queuing', 'Metrics & alerts'],
+    };
+  },
+  transcribeAudio: async () => ({
+    text: 'Simulated microphone transcription from Audio Speech Engine.',
+    engine: 'Audio Speech Engine',
+  }),
+  generateJdQuestions: async (id: string, payload: { jd_text: string; difficulty?: 'Easy' | 'Medium' | 'Hard'; language?: StudyLanguage }): Promise<JdQuestionsResponse> => {
+    await new Promise(resolve => setTimeout(resolve, 350));
+    const docName = load().jobs.find(j => j.id === id)?.name ?? 'Candidate Resume';
+    const cite = { ref: 1, title: docName, file_id: id, score: 0.91, source_type: 'pdf', locator_label: 'p. 1' };
+    return {
+      role_title: 'Senior Backend / Full-Stack Engineer',
+      summary: 'Strong overlap on API architecture and TypeScript UI; deeper distributed caching/K8s scenarios recommended.',
+      matched_skills: ['Python / FastAPI', 'React + TypeScript', 'PostgreSQL Hybrid Search'],
+      skill_gaps: ['Multi-region Kubernetes Autoscaling', 'Kafka Dead-Letter Replay'],
+      questions: [
+        {
+          id: 'jd-q-1',
+          question: 'How would you harden a streaming API service for zero blind retries under downstream rate limits?',
+          requirement_matched: 'API Resilience & Rate Limiting',
+          match_status: 'matched',
+          model_answer: 'Immediately place exhausted keys in cooldown, avoid retry storms, and route via explicit failover policy [1].',
+          difficulty: payload.difficulty ?? 'Medium',
+          citation: cite,
+        },
+        {
+          id: 'jd-q-2',
+          question: 'Walk through designing dead-letter recovery for bursty event pipelines at scale.',
+          requirement_matched: 'Distributed Queue Recovery',
+          match_status: 'gap',
+          model_answer: 'Use idempotent consumer keys, bounded exponential backoff, and an inspectable dead-letter store [1].',
+          difficulty: 'Hard',
+          citation: cite,
+        },
+      ],
+    };
+  },
+  askInsideQuestion: async (id: string, payload: { user_follow_up: string; question_text: string; language?: StudyLanguage }): Promise<AskInsideResponse> => {
+    await new Promise(resolve => setTimeout(resolve, 250));
+    const docName = load().jobs.find(j => j.id === id)?.name ?? 'Document';
+    return {
+      answer: `Focused explanation for "${payload.user_follow_up}": anchored directly to "${payload.question_text.slice(0, 80)}" using facts in ${docName} [1].`,
+      suggested_follow_ups: ['Show a quick code or architecture example', 'Give a 1-line summary', 'Ask me a harder follow-up'],
+      citations: [{ ref: 1, title: docName, file_id: id, score: 0.9, source_type: 'pdf', locator_label: 'p. 1' }],
+    };
+  },
   status: async (id: string) => current(load().jobs.find(job => job.id === id)!),
-  start: async (file: File, fingerprint: string) => {
+  start: async (file: File, fingerprint: string, options?: { allow_video_upload?: boolean; language?: StudyLanguage }) => {
     if (!file.size) throw new Error('Choose a non-empty file.');
     const state = load();
+    const allowVideo = options?.allow_video_upload ?? Boolean(state.allowVideoDefault);
+    const ext = file.name.includes('.') ? `.${file.name.split('.').pop()!.toLowerCase()}` : '';
+    const videoExts = new Set(['.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v', '.mpeg', '.mpg', '.mp3', '.wav', '.m4a', '.ogg', '.flac', '.aac']);
+    const docExts = new Set(['.pdf', '.docx', '.doc', '.txt', '.md', '.csv', '.xlsx', '.xls', '.json', '.rtf']);
+    if (videoExts.has(ext) && !allowVideo) {
+      throw new Error("Video & media uploads are disabled by default to save storage and processing time. Enable 'Allow Video Upload' to upload video files.");
+    }
+    if (!docExts.has(ext) && !videoExts.has(ext)) {
+      throw new Error(`Unsupported file format '${ext || 'unknown'}'. Upload PDF, DOCX, DOC, TXT, MD, CSV, XLSX, XLS, JSON, or RTF.`);
+    }
     const job: MockJob = {
       id: crypto.randomUUID(), name: file.name, status: 'UPLOADING', size_bytes: file.size,
       bytes_received: 0, next_part: 1, fingerprint,

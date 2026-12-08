@@ -17,7 +17,7 @@ from app.core.config import Settings
 from app.ingestion.models import TIMED_KINDS, Locator
 from app.services import llm
 from app.services.index_store import Index
-from app.services.prompts import split_system_prompt
+from app.services.prompts import language_instruction, split_system_prompt
 from app.services.retrieval import Hit, search
 
 NOT_FOUND = "I couldn't find anything relevant in your uploaded documents or media."
@@ -124,7 +124,12 @@ def rewrite_query_with_history(question: str, history: Sequence[dict] | None = N
     return f"{prior_users[-1]} — {cleaned}"
 
 
-def build_prompt(question: str, hits: Sequence[Hit], history: Sequence[dict] | None = None) -> str:
+def build_prompt(
+    question: str,
+    hits: Sequence[Hit],
+    history: Sequence[dict] | None = None,
+    language: str | None = None,
+) -> str:
     # The location (time range / page) comes from OUR database record, never from the model.
     # It is shown in each excerpt header so the model can quote it when the user asks "when" / "where".
     lines = []
@@ -136,8 +141,10 @@ def build_prompt(question: str, hits: Sequence[Hit], history: Sequence[dict] | N
         )
     excerpts = "\n\n".join(lines)
     history_block = _format_history(history)
+    lang_rule = f"\n- Language Preference: {language_instruction(language)}" if language else ""
     return f"""<system_rules>
-{SYSTEM_INSTRUCTIONS}
+{SYSTEM_INSTRUCTIONS}{lang_rule}
+</system_rules>
 </system_rules>
 
 {history_block}<excerpts>
@@ -184,6 +191,7 @@ def answer_question(
     embed_query_fn: Callable[[str, Settings], np.ndarray] = llm.embed_query,
     generate_fn: Callable[[str, Settings], str] = llm.generate,
     history: Sequence[dict] | None = None,
+    language: str | None = None,
 ) -> AnswerResult:
     retrieval_query = rewrite_query_with_history(question, history)
     query_vector = embed_query_fn(retrieval_query, settings)
@@ -192,7 +200,7 @@ def answer_question(
         # Nothing relevant: say so without calling the LLM (cheaper, and it cannot hallucinate).
         return AnswerResult(answer=NOT_FOUND, grounded=False)
 
-    raw = generate_fn(build_prompt(question, hits, history=history), settings)
+    raw = generate_fn(build_prompt(question, hits, history=history, language=language), settings)
     answer, cited = sanitize_citations(raw, len(hits))
     retrieved = [_to_source(i, h) for i, h in enumerate(hits, start=1)]
     return AnswerResult(

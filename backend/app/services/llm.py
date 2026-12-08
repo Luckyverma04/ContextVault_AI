@@ -16,22 +16,57 @@ Functions look the provider modules up at call time so tests can monkeypatch the
 from __future__ import annotations
 
 from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+import dataclasses
 import logging
 import re
 
 import numpy as np
 
-from app.core.config import Settings
-from app.services import gemini, ollama
+from app.core.config import Settings, get_runtime_provider_vault
+from app.services import gemini, model_router, ollama, openai_compat
 from app.services.gemini import GeminiError
+from app.services.model_router import FailoverPermissionRequiredError
 
 log = logging.getLogger(__name__)
+
+_policy_ctx: ContextVar[dict | None] = ContextVar("llm_failover_policy", default=None)
+
+
+@contextmanager
+def failover_policy_context(
+    *,
+    permission_gated: bool = True,
+    auto_failover: bool = False,
+    approved_fallback: bool = False,
+    target_slot_id: str | None = None,
+    task_type: str = "default",
+    vault: dict | None = None,
+):
+    """Attach task-routing and zero-blind-retry failover policy for the current call."""
+    token = _policy_ctx.set({
+        "permission_gated": permission_gated,
+        "auto_failover": auto_failover,
+        "approved_fallback": approved_fallback,
+        "target_slot_id": target_slot_id,
+        "task_type": task_type,
+        "vault": vault,
+    })
+    try:
+        yield
+    finally:
+        _policy_ctx.reset(token)
 
 _VENDOR_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bGEMINI_API_KEY\b|\bGOOGLE_API_KEY\b"), "Cloud AI API key"),
     (re.compile(r"\bgemini-[a-z0-9._-]+\b", re.IGNORECASE), "Cloud AI Engine"),
     (re.compile(r"\bGoogle\s+Gemini\b|\bGemini\b", re.IGNORECASE), "Cloud AI Engine"),
-    (re.compile(r"\bOllama\b", re.IGNORECASE), "Local Offline Engine"),
+    (re.compile(r"\bGroq\b", re.IGNORECASE), "Fast Edge Engine"),
+    (re.compile(r"\bOpenRouter\b", re.IGNORECASE), "Backup Cloud Router"),
+    (re.compile(r"\bDeepSeek\b|\bdeepseek-[a-z0-9._-]+\b", re.IGNORECASE), "Deep Neural Engine"),
+    (re.compile(r"\bwhisper-[a-z0-9._-]+\b", re.IGNORECASE), "Audio Speech Engine"),
+    (re.compile(r"\bOllama\b", re.IGNORECASE), "Local Vault Engine"),
     (re.compile(r"`?ollama\s+serve`?", re.IGNORECASE), "the local inference server"),
     (re.compile(r"`?ollama\s+pull\s+[A-Za-z0-9.:_-]+`?", re.IGNORECASE), "pulling the configured local model"),
 ]
@@ -67,7 +102,124 @@ def _fallback_allowed(settings: Settings) -> bool:
     return settings.llm_provider == "auto"
 
 
+def _has_multi_provider_vault(settings: Settings, policy: dict | None) -> bool:
+    if policy and policy.get("permission_gated"):
+        return True
+    vault = (policy or {}).get("vault") or get_runtime_provider_vault(settings)
+    providers = vault.get("providers") or {}
+    for pid in ("fast_edge", "backup_router", "deep_neural"):
+        prov = providers.get(pid) or {}
+        if prov.get("enabled") and any(k.get("enabled", True) and k.get("api_key") for k in (prov.get("keys") or [])):
+            return True
+    cloud_keys = (providers.get("cloud_primary") or {}).get("keys") or []
+    return len([k for k in cloud_keys if k.get("enabled", True) and k.get("api_key")]) > 1
+
+
+def _run_slot(slot: dict, prompt: str, settings: Settings, *, json_mode: bool = False, max_output_tokens: int = 2048):
+    pid = slot["provider"]
+    if pid == "local_vault":
+        local_settings = dataclasses.replace(
+            settings,
+            ollama_url=slot.get("base_url") or settings.ollama_url,
+            llm_model=slot.get("model") or settings.llm_model,
+        )
+        return ollama.generate_json(prompt, local_settings, max_output_tokens=min(max_output_tokens, 6144)) if json_mode else ollama.generate(prompt, local_settings)
+    if pid == "cloud_primary":
+        slot_settings = dataclasses.replace(
+            settings,
+            gemini_api_key=slot["api_key"],
+            gemini_model=slot.get("model") or settings.gemini_model,
+        )
+        with gemini.single_hit_context(True):
+            return gemini.generate_json(prompt, slot_settings, max_output_tokens=max_output_tokens) if json_mode else gemini.generate(prompt, slot_settings)
+    if json_mode:
+        return openai_compat.generate_json(
+            prompt,
+            base_url=slot["base_url"],
+            api_key=slot["api_key"],
+            model=slot["model"],
+            temperature=settings.llm_temperature,
+            max_output_tokens=max_output_tokens,
+            timeout=settings.request_timeout,
+            slot_id=slot["slot_id"],
+            slot_label=slot["label"],
+        )
+    return openai_compat.generate(
+        prompt,
+        base_url=slot["base_url"],
+        api_key=slot["api_key"],
+        model=slot["model"],
+        temperature=settings.llm_temperature,
+        max_output_tokens=max_output_tokens,
+        timeout=settings.request_timeout,
+        slot_id=slot["slot_id"],
+        slot_label=slot["label"],
+    )
+
+
+def _dispatch_with_failover(prompt: str, settings: Settings, *, json_mode: bool = False, max_output_tokens: int = 2048):
+    policy = _policy_ctx.get() or {}
+    vault = policy.get("vault") or get_runtime_provider_vault(settings)
+    task_type = str(policy.get("task_type") or "default")
+    auto_failover = bool(policy.get("auto_failover", vault.get("auto_failover", False)))
+    approved_fallback = bool(policy.get("approved_fallback", False))
+    target_slot_id = policy.get("target_slot_id")
+    mode = settings.llm_provider or "auto"
+
+    candidates = model_router.select_candidate_slots(
+        vault,
+        task_type,
+        mode=mode,
+        target_slot_id=target_slot_id,
+        settings=settings,
+    )
+    if not candidates:
+        raise GeminiError("All configured AI engines are currently in cooldown or unconfigured.")
+
+    idx = 0
+    while idx < len(candidates):
+        slot = candidates[idx]
+        try:
+            return _run_slot(slot, prompt, settings, json_mode=json_mode, max_output_tokens=max_output_tokens)
+        except GeminiError as exc:
+            status_code = getattr(exc, "status_code", None)
+            is_limit_or_load = status_code in (429, 500, 502, 503, 504) or "rate limit" in str(exc).lower() or "high demand" in str(exc).lower() or "overloaded" in str(exc).lower()
+            if is_limit_or_load:
+                wait_sec = int(getattr(exc, "cooldown_seconds", 60) or 60)
+                info = {"kind": getattr(exc, "error_kind", "overloaded") or "overloaded", "wait_sec": wait_sec, "detail": str(exc)[:120]}
+                wait_sec = model_router.rest_slot(slot["slot_id"], info, key_last4=(slot.get("api_key") or "")[-4:])
+                backup = candidates[idx + 1] if idx + 1 < len(candidates) else None
+                if auto_failover or approved_fallback:
+                    if backup is None:
+                        raise
+                    idx += 1
+                    continue
+                if backup is not None:
+                    raise FailoverPermissionRequiredError(
+                        f"{slot['label']} limit reached (resets in {wait_sec}s). Switch to {backup['label']} to retry?",
+                        status_code=429 if status_code == 429 else 503,
+                        cooldown_seconds=wait_sec,
+                        failed_slot_id=slot["slot_id"],
+                        failed_slot_label=slot["label"],
+                        available_backup_slot=backup["slot_id"],
+                        backup_label=backup["label"],
+                    ) from None
+                raise FailoverPermissionRequiredError(
+                    f"{slot['label']} limit reached (resets in {wait_sec}s). No backup slot is currently configured.",
+                    status_code=429 if status_code == 429 else 503,
+                    cooldown_seconds=wait_sec,
+                    failed_slot_id=slot["slot_id"],
+                    failed_slot_label=slot["label"],
+                    available_backup_slot=None,
+                    backup_label=None,
+                ) from None
+            raise
+
+
 def generate(prompt: str, settings: Settings) -> str:
+    policy = _policy_ctx.get()
+    if _has_multi_provider_vault(settings, policy):
+        return _dispatch_with_failover(prompt, settings, json_mode=False, max_output_tokens=settings.llm_max_output_tokens)
     if uses_gemini_for_generation(settings):
         try:
             return gemini.generate(prompt, settings)
@@ -79,6 +231,9 @@ def generate(prompt: str, settings: Settings) -> str:
 
 
 def generate_json(prompt: str, settings: Settings, *, max_output_tokens: int = 8192) -> dict:
+    policy = _policy_ctx.get()
+    if _has_multi_provider_vault(settings, policy):
+        return _dispatch_with_failover(prompt, settings, json_mode=True, max_output_tokens=max_output_tokens)
     if uses_gemini_for_generation(settings):
         try:
             return gemini.generate_json(prompt, settings, max_output_tokens=max_output_tokens)
@@ -90,6 +245,12 @@ def generate_json(prompt: str, settings: Settings, *, max_output_tokens: int = 8
 
 
 def generate_tokens(prompt: str, settings: Settings) -> Iterator[str]:
+    policy = _policy_ctx.get()
+    if _has_multi_provider_vault(settings, policy):
+        text = _dispatch_with_failover(prompt, settings, json_mode=False, max_output_tokens=settings.llm_max_output_tokens)
+        if text:
+            yield text
+        return
     if uses_gemini_for_generation(settings):
         started = False
         try:

@@ -240,6 +240,173 @@ def get_settings() -> Settings:
 
 
 _runtime_cloud_api_key: Optional[str] = None
+_runtime_provider_vault: Optional[dict] = None
+
+PROVIDER_SLOTS: dict[str, dict[str, str]] = {
+    "cloud_primary": {
+        "label": "Turbo Cloud Slot A",
+        "description": "High-context study kit, multimodal & deep reasoning engine",
+        "default_base_url": "https://generativelanguage.googleapis.com/v1beta",
+        "default_model": "gemini-3.8-flash",
+    },
+    "fast_edge": {
+        "label": "Fast Edge Engine",
+        "description": "Ultra-fast quiz, chat, Ask-Inside & live audio STT engine",
+        "default_base_url": "https://api.groq.com/openai/v1",
+        "default_model": "llama-3.3-70b-versatile",
+    },
+    "backup_router": {
+        "label": "Backup Cloud Router",
+        "description": "Multi-model resilient backup routing pool",
+        "default_base_url": "https://openrouter.ai/api/v1",
+        "default_model": "meta-llama/llama-3.3-70b-instruct:free",
+    },
+    "deep_neural": {
+        "label": "Deep Neural Engine",
+        "description": "Deep-reasoning & cost-efficient technical interview backup",
+        "default_base_url": "https://api.deepseek.com/v1",
+        "default_model": "deepseek-chat",
+    },
+    "local_vault": {
+        "label": "Local Vault Engine",
+        "description": "100% offline private local model endpoint",
+        "default_base_url": "http://localhost:11434",
+        "default_model": "llama3.2",
+    },
+}
+
+
+def default_provider_vault(settings: Settings | None = None) -> dict:
+    """Build default white-labeled provider vault structure preserving single-key `.env` compat."""
+    cloud_key = ((settings.gemini_api_key if settings is not None else _runtime_cloud_api_key) or "").strip()
+    providers: dict[str, dict] = {}
+    for pid, meta in PROVIDER_SLOTS.items():
+        model = meta["default_model"]
+        base_url = meta["default_base_url"]
+        if settings and pid == "cloud_primary":
+            model = settings.gemini_model or model
+        elif settings and pid == "local_vault":
+            base_url = settings.ollama_url or base_url
+            model = settings.llm_model or model
+        keys = [{"id": f"{pid}:0", "label": f"{meta['label']} Key #1", "api_key": cloud_key, "enabled": True}] if (pid == "cloud_primary" and cloud_key) else []
+        providers[pid] = {
+            "id": pid,
+            "label": meta["label"],
+            "description": meta["description"],
+            "enabled": True if (pid in {"cloud_primary", "local_vault"} or keys) else False,
+            "base_url": base_url,
+            "model": model,
+            "keys": keys,
+        }
+    return {
+        "providers": providers,
+        "auto_failover": False,
+        "allow_video_default": False,
+    }
+
+
+def _normalize_vault_payload(raw: object, settings: Settings | None = None) -> dict:
+    base = default_provider_vault(settings)
+    if not isinstance(raw, dict):
+        return base
+    raw_providers = raw.get("providers") if isinstance(raw.get("providers"), dict) else {}
+    for pid, meta in PROVIDER_SLOTS.items():
+        slot = base["providers"][pid]
+        incoming = raw_providers.get(pid)
+        if not isinstance(incoming, dict):
+            continue
+        if "enabled" in incoming:
+            slot["enabled"] = bool(incoming["enabled"])
+        if isinstance(incoming.get("model"), str) and incoming["model"].strip():
+            slot["model"] = incoming["model"].strip()[:120]
+        if isinstance(incoming.get("base_url"), str) and incoming["base_url"].strip():
+            slot["base_url"] = incoming["base_url"].strip().rstrip("/")[:240]
+        raw_keys = incoming.get("keys")
+        if isinstance(raw_keys, list):
+            cleaned_keys: list[dict] = []
+            for idx, entry in enumerate(raw_keys[:10]):
+                if not isinstance(entry, dict):
+                    continue
+                api_val = str(entry.get("api_key") or "").strip()
+                if not api_val or any(ch in api_val for ch in "\r\n\x00"):
+                    continue
+                cleaned_keys.append({
+                    "id": f"{pid}:{len(cleaned_keys)}",
+                    "label": str(entry.get("label") or f"{meta['label']} Key #{len(cleaned_keys) + 1}").strip()[:48],
+                    "api_key": api_val,
+                    "enabled": bool(entry.get("enabled", True)),
+                })
+            slot["keys"] = cleaned_keys
+    # Backfill `.env`/settings key into cloud_primary if vault had zero keys for it.
+    env_key = ((settings.gemini_api_key if settings is not None else _runtime_cloud_api_key) or "").strip()
+    if env_key and not base["providers"]["cloud_primary"]["keys"]:
+        base["providers"]["cloud_primary"]["keys"] = [{
+            "id": "cloud_primary:0",
+            "label": "Turbo Cloud Slot A Key #1",
+            "api_key": env_key,
+            "enabled": True,
+        }]
+        base["providers"]["cloud_primary"]["enabled"] = True
+    base["auto_failover"] = bool(raw.get("auto_failover", False))
+    base["allow_video_default"] = bool(raw.get("allow_video_default", False))
+    return base
+
+
+def get_runtime_provider_vault(settings: Settings | None = None) -> dict:
+    """Return the active in-memory provider vault, normalized against `settings`."""
+    return _normalize_vault_payload(_runtime_provider_vault, settings)
+
+
+def load_provider_vault(session=None, settings: Settings | None = None) -> dict:
+    """Load and decrypt multi-provider vault from PostgreSQL or in-memory cache."""
+    import json
+    if session is not None and hasattr(session, "get"):
+        try:
+            raw = get_db_setting(session, "provider_vault")
+            if raw:
+                parsed = json.loads(raw)
+                normalized = _normalize_vault_payload(parsed, settings)
+                global _runtime_provider_vault
+                _runtime_provider_vault = normalized
+                return normalized
+        except Exception:
+            pass
+    return get_runtime_provider_vault(settings)
+
+
+def save_provider_vault(
+    session,
+    vault: dict,
+    *,
+    actor_user_id=None,
+    env_path: Path | None = None,
+    settings: Settings | None = None,
+) -> dict:
+    """Encrypt & persist the multi-provider vault to PostgreSQL and sync runtime primary key."""
+    import json
+    global _runtime_provider_vault
+    normalized = _normalize_vault_payload(vault, settings)
+    _runtime_provider_vault = normalized
+    if session is not None and hasattr(session, "get") and hasattr(session, "add"):
+        set_db_setting(session, "provider_vault", json.dumps(normalized), actor_user_id=actor_user_id)
+        set_db_setting(session, "auto_failover", "1" if normalized["auto_failover"] else "0", actor_user_id=actor_user_id)
+        set_db_setting(
+            session,
+            "allow_video_default",
+            "1" if normalized["allow_video_default"] else "0",
+            actor_user_id=actor_user_id,
+        )
+    primary_keys = [
+        k["api_key"]
+        for k in normalized["providers"]["cloud_primary"]["keys"]
+        if k.get("enabled", True) and k.get("api_key")
+    ]
+    if primary_keys:
+        persist_cloud_api_key(primary_keys[0], env_path=env_path, session=session, actor_user_id=actor_user_id)
+    elif normalized["providers"]["cloud_primary"]["keys"] == [] and _runtime_cloud_api_key:
+        # Admin explicitly removed all cloud_primary keys.
+        persist_cloud_api_key(None, env_path=env_path, session=session, actor_user_id=actor_user_id)
+    return normalized
 
 
 def set_runtime_cloud_api_key(api_key: str | None) -> str | None:
@@ -290,11 +457,12 @@ def set_db_setting(session, key: str, value: str | None, *, actor_user_id=None) 
 
 
 def sync_runtime_settings_from_db(session) -> None:
-    """Load persisted encrypted Cloud API key from PostgreSQL into memory on startup."""
+    """Load persisted encrypted Cloud API key & multi-provider vault from PostgreSQL on startup."""
     try:
         stored = get_db_setting(session, "cloud_api_key")
         if stored:
             set_runtime_cloud_api_key(stored)
+        load_provider_vault(session)
     except Exception:
         pass
 

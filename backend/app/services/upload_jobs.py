@@ -158,8 +158,15 @@ def process_upload_job(job_id: uuid.UUID, settings: Settings, engine_mode: str |
                                 meta["study_kit_status"] = "generating"
                                 doc.extra_metadata = meta
                                 kit_session.commit()
-                                with gemini.telemetry_context("study_kit", telemetry_events.append):
-                                    kit = generate_and_save_study_kit(kit_session, doc, gen_settings)
+                                with gemini.telemetry_context("study_kit", telemetry_events.append), llm.failover_policy_context(
+                                    permission_gated=True, auto_failover=True, task_type="study_kit",
+                                ):
+                                    kit = generate_and_save_study_kit(
+                                        kit_session,
+                                        doc,
+                                        gen_settings,
+                                        language=processing_metadata.get("language"),
+                                    )
                                 engine_tier = "local" if (kit.get("provider") in {"ollama", "local"}) else "cloud"
                                 for ev in telemetry_events:
                                     log_ai_telemetry(

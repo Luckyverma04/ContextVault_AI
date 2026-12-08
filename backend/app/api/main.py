@@ -19,25 +19,28 @@ import shutil
 import time
 from collections.abc import Iterator
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
+from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request, status
 from fastapi import UploadFile, File
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
 from app.api.auth import build_auth_service, get_current_user, get_db_session, require_admin
 from app.auth.security import AuthenticationError
 from app.core.config import (
-    Settings, get_db_setting, get_settings, masked_api_key, persist_cloud_api_key,
-    set_db_setting, sync_runtime_settings_from_db,
+    PROVIDER_SLOTS, Settings, get_db_setting, get_settings, load_provider_vault,
+    masked_api_key, persist_cloud_api_key, save_provider_vault, set_db_setting,
+    sync_runtime_settings_from_db,
 )
 from app.db.models import AuditEvent, Conversation, Document, DocumentShare, UploadJob, User
+from app.ingestion.detect import validate_upload_extension
 from app.ingestion.models import FileStatus
 from app.services.answering import answer_question
 from app.services.history import add_message, record_audit
 from app.services.semantic_cache import get_cached_answer, knowledge_fingerprint, put_cached_answer
 from app.db.session import get_engine, get_session_factory
-from app.services import gemini, llm, model_router, ollama, sharing, telemetry, usage
+from app.services import gemini, interview, llm, model_router, ollama, openai_compat, sharing, telemetry, usage
+from app.services.model_router import FailoverPermissionRequiredError
 from app.services.study_kit import (
     STUDY_DECK_SOURCE_TYPE,
     evaluate_viva_answer,
@@ -85,6 +88,23 @@ async def _private_cache_control(request: Request, call_next):
     return response
 
 
+@app.exception_handler(FailoverPermissionRequiredError)
+async def _failover_permission_handler(_request: Request, exc: FailoverPermissionRequiredError):
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={
+            "detail": str(exc),
+            "code": exc.code,
+            "cooldown_seconds": exc.cooldown_seconds,
+            "failed_slot_id": exc.failed_slot_id,
+            "failed_slot_label": exc.failed_slot_label,
+            "available_backup_slot": exc.available_backup_slot,
+            "backup_label": exc.backup_label,
+        },
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
 EngineMode = Literal["auto", "cloud", "local", "gemini", "ollama"]
 
 
@@ -98,10 +118,16 @@ class AdminAiConfigUpdateRequest(BaseModel):
     clear_key: bool = False
     test_connection: bool = False
     daily_limit: int | None = None
+    auto_failover: bool | None = None
+    allow_video_default: bool | None = None
+    provider_updates: dict[str, dict] | None = None
 
 
 class AdminAiKeyTestRequest(BaseModel):
     cloud_api_key: str | None = None
+    provider_id: str | None = None
+    model: str | None = None
+    base_url: str | None = None
 
 
 class DocumentShareRequest(BaseModel):
@@ -134,6 +160,9 @@ class AskRequest(BaseModel):
     question: str
     mode: EngineMode | None = None
     source: str | None = None
+    language: str | None = None
+    approved_fallback: bool = False
+    target_slot_id: str | None = None
 
 
 class UploadCreateRequest(BaseModel):
@@ -141,11 +170,16 @@ class UploadCreateRequest(BaseModel):
     size_bytes: int
     content_type: str | None = None
     fingerprint: str | None = None
+    allow_video_upload: bool | None = None
+    language: str | None = None
 
 
 class StudyKitRegenerateRequest(BaseModel):
     mode: EngineMode | None = None
     force_restart: bool = False
+    language: str | None = None
+    approved_fallback: bool = False
+    target_slot_id: str | None = None
 
 
 class UploadRetryRequest(BaseModel):
@@ -164,12 +198,18 @@ class StudyProgressUpdate(BaseModel):
 
 class WeakSpotDrillRequest(BaseModel):
     mode: EngineMode | None = None
+    language: str | None = None
+    approved_fallback: bool = False
+    target_slot_id: str | None = None
 
 
 class StudyDeckCreateRequest(BaseModel):
     title: str
     file_ids: list[str]
     mode: EngineMode | None = None
+    language: str | None = None
+    approved_fallback: bool = False
+    target_slot_id: str | None = None
 
 
 class VivaEvaluateRequest(BaseModel):
@@ -179,12 +219,90 @@ class VivaEvaluateRequest(BaseModel):
     citations: list[dict[str, object]] = Field(default_factory=list)
     mode: EngineMode | None = None
     question_id: str | None = None
+    language: str | None = None
+    approved_fallback: bool = False
+    target_slot_id: str | None = None
 
 
-def _resolve_gen_settings(settings: Settings, mode: str | None) -> Settings:
+class AudioInterviewStartRequest(BaseModel):
+    tech_tags: list[str] = Field(default_factory=list)
+    role_focus: str | None = None
+    difficulty: Literal["Easy", "Medium", "Hard"] = "Medium"
+    language: str | None = None
+    mode: EngineMode | None = None
+    approved_fallback: bool = False
+    target_slot_id: str | None = None
+
+
+class AudioInterviewTurnRequest(BaseModel):
+    question: str
+    expected_points: list[str] = Field(default_factory=list)
+    user_answer: str
+    tech_tags: list[str] = Field(default_factory=list)
+    history: list[dict[str, str]] = Field(default_factory=list)
+    difficulty: Literal["Easy", "Medium", "Hard"] = "Medium"
+    language: str | None = None
+    mode: EngineMode | None = None
+    approved_fallback: bool = False
+    target_slot_id: str | None = None
+
+
+class JdQuestionsRequest(BaseModel):
+    jd_text: str
+    difficulty: Literal["Easy", "Medium", "Hard"] = "Medium"
+    language: str | None = None
+    mode: EngineMode | None = None
+    approved_fallback: bool = False
+    target_slot_id: str | None = None
+
+
+class AskInsideQuestionRequest(BaseModel):
+    context_type: str = "question"
+    question_text: str
+    user_follow_up: str
+    model_answer: str = ""
+    user_answer: str = ""
+    language: str | None = None
+    mode: EngineMode | None = None
+    approved_fallback: bool = False
+    target_slot_id: str | None = None
+
+
+def _has_any_cloud_key(settings: Settings, session: Session | None = None) -> bool:
+    if settings.gemini_api_key:
+        return True
+    vault = load_provider_vault(session, settings)
+    for pid in ("cloud_primary", "fast_edge", "backup_router", "deep_neural"):
+        prov = (vault.get("providers") or {}).get(pid) or {}
+        if prov.get("enabled") and any(k.get("enabled", True) and k.get("api_key") for k in (prov.get("keys") or [])):
+            return True
+    return False
+
+
+def _llm_policy(
+    session: Session | None,
+    settings: Settings,
+    *,
+    task_type: str,
+    payload: object | None = None,
+):
+    vault = load_provider_vault(session, settings)
+    approved_fallback = bool(getattr(payload, "approved_fallback", False)) if payload is not None else False
+    target_slot_id = getattr(payload, "target_slot_id", None) if payload is not None else None
+    return llm.failover_policy_context(
+        permission_gated=True,
+        auto_failover=bool(vault.get("auto_failover", False)),
+        approved_fallback=approved_fallback,
+        target_slot_id=target_slot_id,
+        task_type=task_type,
+        vault=vault,
+    )
+
+
+def _resolve_gen_settings(settings: Settings, mode: str | None, session: Session | None = None) -> Settings:
     normalized = llm.normalize_mode_alias(mode)
     if normalized in {"auto", "gemini", "ollama"}:
-        if normalized == "gemini" and not settings.gemini_api_key:
+        if normalized == "gemini" and not _has_any_cloud_key(settings, session):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Cloud AI Engine is not configured. Ask an administrator to add a Cloud AI API key.",
@@ -455,7 +573,7 @@ def regenerate_study_kit(
 ) -> dict[str, object]:
     document = _owned_document(session, file_id, user, lock=True, min_role="editor")
     _enforce_daily_quota(session, user, settings)
-    gen_settings = _resolve_gen_settings(settings, payload.mode)
+    gen_settings = _resolve_gen_settings(settings, payload.mode, session)
     if payload.force_restart:
         reset_meta = dict(document.extra_metadata or {})
         for key in ("study_kit", "study_kit_checkpoint", "study_kit_error", "study_kit_status"):
@@ -464,7 +582,9 @@ def regenerate_study_kit(
         session.commit()
     telemetry_events: list[dict] = []
     try:
-        with gemini.telemetry_context("study_kit", telemetry_events.append):
+        with gemini.telemetry_context("study_kit", telemetry_events.append), _llm_policy(
+            session, gen_settings, task_type="study_kit", payload=payload
+        ):
             if document.source_type == STUDY_DECK_SOURCE_TYPE:
                 from app.db.models import Chunk
 
@@ -481,7 +601,9 @@ def regenerate_study_kit(
                     )
                     for doc in source_docs
                 ]
-                kit = generate_multi_doc_study_kit(document.name, source_docs, chunks_by_doc, gen_settings)
+                kit = generate_multi_doc_study_kit(
+                    document.name, source_docs, chunks_by_doc, gen_settings, language=payload.language
+                )
                 updated_meta = dict(meta)
                 updated_meta["study_kit"] = kit
                 updated_meta["study_kit_status"] = "ready"
@@ -491,10 +613,12 @@ def regenerate_study_kit(
                 _flush_telemetry_events(session, user=user, resource_id=document.file_id, events=telemetry_events, settings=gen_settings)
                 session.commit()
             else:
-                kit = generate_and_save_study_kit(session, document, gen_settings)
+                kit = generate_and_save_study_kit(session, document, gen_settings, language=payload.language)
                 _record_usage_start(session, user, "document", document.file_id)
                 _flush_telemetry_events(session, user=user, resource_id=document.file_id, events=telemetry_events, settings=gen_settings)
                 session.commit()
+    except FailoverPermissionRequiredError:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from None
     except (OllamaError, GeminiError) as exc:
@@ -589,15 +713,12 @@ def evaluate_viva(
 
     document = _owned_document(session, file_id, user, lock=True, min_role="editor")
     _enforce_daily_quota(session, user, settings)
-    gen_settings = _resolve_gen_settings(settings, payload.mode)
+    gen_settings = _resolve_gen_settings(settings, payload.mode, session)
     telemetry_events: list[dict] = []
     try:
-        with gemini.telemetry_context("multi_deck", telemetry_events.append):
-            pass
-    except Exception:
-        pass
-    try:
-        with gemini.telemetry_context("viva_eval", telemetry_events.append):
+        with gemini.telemetry_context("viva_eval", telemetry_events.append), _llm_policy(
+            session, gen_settings, task_type="viva_eval", payload=payload
+        ):
             evaluation = evaluate_viva_answer(
                 session,
                 document,
@@ -605,8 +726,11 @@ def evaluate_viva(
                 model_answer=model_answer,
                 user_answer=user_answer,
                 citations=payload.citations,
+                language=payload.language,
                 settings=gen_settings,
             )
+    except FailoverPermissionRequiredError:
+        raise
     except (OllamaError, GeminiError) as exc:
         _flush_telemetry_events(session, user=user, resource_id=getattr(document, "file_id", file_id), events=telemetry_events, settings=gen_settings)
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=llm.sanitize_error_message(exc)) from None
@@ -646,12 +770,21 @@ def weak_spot_drill(
     document = _owned_document(session, file_id, user, lock=True, min_role="editor")
     _enforce_daily_quota(session, user, settings)
     mode = payload.mode if payload is not None else None
-    gen_settings = _resolve_gen_settings(settings, mode)
+    gen_settings = _resolve_gen_settings(settings, mode, session)
     telemetry_events: list[dict] = []
 
     try:
-        with gemini.telemetry_context("weak_spot_drill", telemetry_events.append):
-            drill = generate_weak_spot_drill(session, document, gen_settings)
+        with gemini.telemetry_context("weak_spot_drill", telemetry_events.append), _llm_policy(
+            session, gen_settings, task_type="quiz", payload=payload
+        ):
+            drill = generate_weak_spot_drill(
+                session,
+                document,
+                gen_settings,
+                language=payload.language if payload is not None else None,
+            )
+    except FailoverPermissionRequiredError:
+        raise
     except (OllamaError, GeminiError) as exc:
         _flush_telemetry_events(session, user=user, resource_id=getattr(document, "file_id", file_id), events=telemetry_events, settings=gen_settings)
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=llm.sanitize_error_message(exc)) from None
@@ -722,7 +855,7 @@ def create_study_deck(
         raise HTTPException(status_code=422, detail="Select between 2 and 5 documents to combine into a Subject Study Deck.")
 
     _enforce_daily_quota(session, user, settings)
-    gen_settings = _resolve_gen_settings(settings, payload.mode)
+    gen_settings = _resolve_gen_settings(settings, payload.mode, session)
 
     source_docs: list[Document] = []
     for fid in unique_ids:
@@ -742,8 +875,14 @@ def create_study_deck(
     ]
     telemetry_events: list[dict] = []
     try:
-        with gemini.telemetry_context("multi_deck", telemetry_events.append):
-            kit = generate_multi_doc_study_kit(title, source_docs, chunks_by_doc, gen_settings)
+        with gemini.telemetry_context("multi_deck", telemetry_events.append), _llm_policy(
+            session, gen_settings, task_type="study_kit", payload=payload
+        ):
+            kit = generate_multi_doc_study_kit(
+                title, source_docs, chunks_by_doc, gen_settings, language=payload.language
+            )
+    except FailoverPermissionRequiredError:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
     except (OllamaError, GeminiError) as exc:
@@ -1073,6 +1212,16 @@ def create_upload_job(
     filename = _safe_upload_name(payload.filename)
     if not filename or not 0 < payload.size_bytes <= settings.max_file_bytes:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid upload metadata.")
+    vault = load_provider_vault(session, settings)
+    effective_allow_video = (
+        bool(payload.allow_video_upload)
+        if payload.allow_video_upload is not None
+        else bool(vault.get("allow_video_default", False))
+    )
+    try:
+        validate_upload_extension(filename, allow_video=effective_allow_video)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
     fingerprint = payload.fingerprint
     if fingerprint is not None and not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
         raise HTTPException(status_code=422, detail="Invalid upload fingerprint.")
@@ -1082,8 +1231,9 @@ def create_upload_job(
         multipart = create_object_store(settings).start_multipart(object_key, payload.content_type)
     except ObjectStoreError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from None
+    proc_meta = {"language": payload.language} if payload.language else {}
     job = UploadJob(owner_id=user.id, object_key=object_key, original_name=filename, content_type=payload.content_type,
-                    size_bytes=payload.size_bytes, multipart_upload_id=multipart.upload_id)
+                    size_bytes=payload.size_bytes, multipart_upload_id=multipart.upload_id, processing_metadata=proc_meta)
     session.add(job)
     session.commit()
     return _upload_details(job)
@@ -1211,10 +1361,15 @@ def upload_document(
     upload: Annotated[UploadFile, File(...)],
     user: Annotated[User, Depends(get_current_user)],
     settings: Annotated[Settings, Depends(get_settings)],
+    allow_video: Annotated[bool, Form()] = False,
 ) -> dict[str, object]:
     if settings.storage_backend != "postgres":
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Authenticated upload requires PostgreSQL storage.")
     original_name = _safe_upload_name(upload.filename)
+    try:
+        validate_upload_extension(original_name, allow_video=allow_video)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
     temp_dir: str | None = None
     store = _open_store(settings, user.id)
     try:
@@ -1334,10 +1489,53 @@ def admin_me(user: Annotated[User, Depends(require_admin)]) -> dict[str, object]
     return {"id": str(user.id), "email": user.email, "is_admin": user.is_admin, "role": "ADMIN"}
 
 
+_SLOT_DISPLAY_DEFAULTS: dict[str, tuple[str, str]] = {
+    "cloud_primary": ("neural-studio-v2", "cloud://primary-engine"),
+    "fast_edge": ("edge-fast-70b", "cloud://fast-edge-engine"),
+    "backup_router": ("router-balanced-pool", "cloud://backup-router"),
+    "deep_neural": ("deep-reasoner-v1", "cloud://deep-neural-engine"),
+    "local_vault": ("local-vault-8b", "local://offline-vault"),
+}
+_VENDOR_SUBSTRINGS = ("gemini", "groq", "openrouter", "deepseek", "ollama", "googleapis")
+
+
+def _provider_slots_public_view(vault: dict) -> list[dict[str, object]]:
+    out: list[dict[str, object]] = []
+    providers = vault.get("providers") or {}
+    for pid, meta in PROVIDER_SLOTS.items():
+        prov = providers.get(pid) or {}
+        masked_keys = []
+        for idx, k in enumerate(prov.get("keys") or []):
+            m_str, last4 = masked_api_key(k.get("api_key"))
+            masked_keys.append({
+                "id": str(k.get("id") or f"{pid}:{idx}"),
+                "label": str(k.get("label") or f"{meta['label']} Key #{idx + 1}"),
+                "masked_key": m_str,
+                "key_last4": last4,
+                "enabled": bool(k.get("enabled", True)),
+            })
+        alias_model, alias_url = _SLOT_DISPLAY_DEFAULTS[pid]
+        raw_model = str(prov.get("model") or meta["default_model"])
+        raw_url = str(prov.get("base_url") or meta["default_base_url"])
+        display_model = alias_model if (raw_model == meta["default_model"] or any(v in raw_model.lower() for v in _VENDOR_SUBSTRINGS)) else raw_model
+        display_url = alias_url if (raw_url == meta["default_base_url"] or any(v in raw_url.lower() for v in _VENDOR_SUBSTRINGS)) else raw_url
+        out.append({
+            "id": pid,
+            "label": meta["label"],
+            "description": meta["description"],
+            "enabled": bool(prov.get("enabled", False)),
+            "model": display_model,
+            "base_url": display_url,
+            "keys": masked_keys,
+        })
+    return out
+
+
 def _admin_ai_config_payload(settings: Settings, session: Session | None = None) -> dict[str, object]:
-    cloud_configured = bool(settings.gemini_api_key)
+    vault = load_provider_vault(session, settings)
+    cloud_configured = _has_any_cloud_key(settings, session)
     masked_key, key_last4 = masked_api_key(settings.gemini_api_key)
-    active_engine = "cloud" if llm.uses_gemini_for_generation(settings) else "local"
+    active_engine = "cloud" if (cloud_configured and settings.llm_provider != "ollama") else "local"
     limit = _effective_daily_limit(session, settings) if session is not None else settings.daily_limit
     return {
         "cloud_configured": cloud_configured,
@@ -1350,7 +1548,10 @@ def _admin_ai_config_payload(settings: Settings, session: Session | None = None)
         "top_k": settings.top_k,
         "min_score": settings.min_score,
         "daily_limit": limit,
-        "router_status": model_router.router_status(settings),
+        "auto_failover": bool(vault.get("auto_failover", False)),
+        "allow_video_default": bool(vault.get("allow_video_default", False)),
+        "provider_slots": _provider_slots_public_view(vault),
+        "router_status": model_router.router_status(settings, vault),
     }
 
 
@@ -1370,9 +1571,17 @@ def update_admin_ai_config(
     session: Annotated[Session, Depends(get_db_session)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> dict[str, object]:
+    vault = load_provider_vault(session, settings)
     updated_key = settings.gemini_api_key
+    has_extra_updates = (
+        payload.daily_limit is not None
+        or payload.auto_failover is not None
+        or payload.allow_video_default is not None
+        or payload.provider_updates is not None
+    )
     if payload.clear_key:
         updated_key = persist_cloud_api_key(None, session=session, actor_user_id=admin.id)
+        vault["providers"]["cloud_primary"]["keys"] = []
         model_router.clear_all(session=session)
     elif payload.cloud_api_key is not None:
         raw_key = payload.cloud_api_key.strip()
@@ -1382,17 +1591,75 @@ def update_admin_ai_config(
                 detail="Enter a valid Cloud AI API key (at least 10 characters), or choose clear_key.",
             )
         updated_key = persist_cloud_api_key(raw_key, session=session, actor_user_id=admin.id)
+        existing_keys = list(vault["providers"]["cloud_primary"].get("keys") or [])
+        if existing_keys:
+            existing_keys[0] = {**existing_keys[0], "api_key": raw_key, "enabled": True}
+        else:
+            existing_keys = [{"id": "cloud_primary:0", "label": "Turbo Cloud Slot A Key #1", "api_key": raw_key, "enabled": True}]
+        vault["providers"]["cloud_primary"]["keys"] = existing_keys
+        vault["providers"]["cloud_primary"]["enabled"] = True
         model_router.clear_all(session=session)
-    elif payload.daily_limit is None:
+    elif not has_extra_updates:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Provide a Cloud AI API key, clear_key, or daily_limit update.",
+            detail="Provide a Cloud AI API key, clear_key, provider pool update, or quota/policy update.",
         )
+
+    if payload.auto_failover is not None:
+        vault["auto_failover"] = bool(payload.auto_failover)
+    if payload.allow_video_default is not None:
+        vault["allow_video_default"] = bool(payload.allow_video_default)
+
+    if payload.provider_updates:
+        for pid, upd in payload.provider_updates.items():
+            if pid not in vault["providers"] or not isinstance(upd, dict):
+                continue
+            slot = vault["providers"][pid]
+            if "enabled" in upd:
+                slot["enabled"] = bool(upd["enabled"])
+            alias_model, alias_url = _SLOT_DISPLAY_DEFAULTS[pid]
+            if isinstance(upd.get("model"), str) and upd["model"].strip() and upd["model"].strip() != alias_model:
+                slot["model"] = upd["model"].strip()[:120]
+            if isinstance(upd.get("base_url"), str) and upd["base_url"].strip() and upd["base_url"].strip() != alias_url:
+                slot["base_url"] = upd["base_url"].strip().rstrip("/")[:240]
+            # Key mutations inside a slot: add_key, remove_key_id, toggle_key_id, reorder_key_ids
+            keys = list(slot.get("keys") or [])
+            if isinstance(upd.get("add_key"), str) and upd["add_key"].strip():
+                new_val = upd["add_key"].strip()
+                if len(new_val) < 10 or any(ch in new_val for ch in "\r\n\x00"):
+                    raise HTTPException(status_code=422, detail="Each API key must be at least 10 characters cleanly formatted.")
+                keys.append({
+                    "id": f"{pid}:{len(keys)}",
+                    "label": str(upd.get("add_key_label") or f"{PROVIDER_SLOTS[pid]['label']} Key #{len(keys) + 1}").strip()[:48],
+                    "api_key": new_val,
+                    "enabled": True,
+                })
+                slot["enabled"] = True
+            if isinstance(upd.get("remove_key_id"), str):
+                rid = upd["remove_key_id"]
+                keys = [k for k in keys if k.get("id") != rid]
+            if isinstance(upd.get("toggle_key_id"), str):
+                tid = upd["toggle_key_id"]
+                keys = [{**k, "enabled": not k.get("enabled", True)} if k.get("id") == tid else k for k in keys]
+            if isinstance(upd.get("reorder_key_ids"), list):
+                by_id = {k["id"]: k for k in keys}
+                reordered = [by_id[kid] for kid in upd["reorder_key_ids"] if kid in by_id]
+                for k in keys:
+                    if k["id"] not in upd["reorder_key_ids"]:
+                        reordered.append(k)
+                keys = reordered
+            slot["keys"] = [{**k, "id": f"{pid}:{idx}"} for idx, k in enumerate(keys[:10])]
 
     if payload.daily_limit is not None:
         if payload.daily_limit < 0 or payload.daily_limit > 10000:
             raise HTTPException(status_code=422, detail="daily_limit must be between 0 and 10000.")
         set_db_setting(session, "daily_limit", str(payload.daily_limit), actor_user_id=admin.id)
+
+    vault = save_provider_vault(session, vault, actor_user_id=admin.id, settings=settings)
+    if vault["providers"]["cloud_primary"]["keys"]:
+        first_active = next((k["api_key"] for k in vault["providers"]["cloud_primary"]["keys"] if k.get("enabled", True)), None)
+        if first_active:
+            updated_key = first_active
 
     next_settings = dataclasses.replace(
         settings,
@@ -1411,7 +1678,7 @@ def update_admin_ai_config(
         actor_user_id=admin.id,
         action="admin.ai_config.updated",
         resource_type="system",
-        metadata={"cloud_configured": bool(updated_key), "tested": bool(payload.test_connection)},
+        metadata={"cloud_configured": _has_any_cloud_key(next_settings, session), "tested": bool(payload.test_connection)},
     )
     session.commit()
     return {**_admin_ai_config_payload(next_settings, session), "connection_test": connection_test}
@@ -1512,19 +1779,47 @@ def analytics_csv(
 @app.post("/admin/ai-config/test")
 def test_admin_ai_config(
     admin: Annotated[User, Depends(require_admin)],
+    session: Annotated[Session, Depends(get_db_session)],
     settings: Annotated[Settings, Depends(get_settings)],
     payload: AdminAiKeyTestRequest | None = None,
 ) -> dict[str, object]:
     _ = admin
-    candidate = ((payload.cloud_api_key if payload is not None else None) or settings.gemini_api_key or "").strip()
+    pid = ((payload.provider_id if payload is not None else None) or "cloud_primary").strip()
+    vault = load_provider_vault(session, settings)
+    prov = (vault.get("providers") or {}).get(pid) or {}
+    fallback_key = next((k.get("api_key") for k in (prov.get("keys") or []) if k.get("enabled", True) and k.get("api_key")), None)
+    candidate = ((payload.cloud_api_key if payload is not None else None) or fallback_key or (settings.gemini_api_key if pid == "cloud_primary" else "") or "").strip()
+    if pid == "local_vault":
+        base_url = (payload.base_url if payload else None) or prov.get("base_url") or settings.ollama_url
+        try:
+            import requests as _req
+            resp = _req.get(f"{str(base_url).rstrip('/')}/api/tags", timeout=5.0)
+            if resp.status_code < 400:
+                return {"ok": True, "message": "Local Vault Engine connected and verified."}
+            return {"ok": False, "message": f"Local Vault Engine returned HTTP {resp.status_code}."}
+        except Exception as exc:
+            return {"ok": False, "message": f"Local Vault Engine offline: {llm.sanitize_error_message(exc)}"}
     if not candidate:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="No Cloud AI API key provided or configured to test.",
         )
-    test_settings = dataclasses.replace(settings, gemini_api_key=candidate)
+    if pid == "cloud_primary":
+        test_settings = dataclasses.replace(settings, gemini_api_key=candidate)
+        try:
+            return gemini.test_connectivity(test_settings)
+        except GeminiError as exc:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=llm.sanitize_error_message(exc)) from None
+    base_url = str((payload.base_url if payload else None) or prov.get("base_url") or PROVIDER_SLOTS[pid]["default_base_url"])
+    model = str((payload.model if payload else None) or prov.get("model") or PROVIDER_SLOTS[pid]["default_model"])
     try:
-        return gemini.test_connectivity(test_settings)
+        return openai_compat.test_key(
+            base_url=base_url,
+            api_key=candidate,
+            model=model,
+            slot_id=f"{pid}:test",
+            slot_label=PROVIDER_SLOTS[pid]["label"],
+        )
     except GeminiError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=llm.sanitize_error_message(exc)) from None
 
@@ -1532,10 +1827,12 @@ def test_admin_ai_config(
 @app.get("/system/ai-config")
 def get_ai_config(
     _user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> dict[str, object]:
-    cloud_ready = bool(settings.gemini_api_key)
-    uses_cloud_llm = llm.uses_gemini_for_generation(settings)
+    vault = load_provider_vault(session, settings)
+    cloud_ready = _has_any_cloud_key(settings, session)
+    uses_cloud_llm = cloud_ready and settings.llm_provider != "ollama"
     active_engine = "cloud" if uses_cloud_llm else "local"
     if settings.embed_provider == "gemini" and uses_cloud_llm:
         mode = "cloud"
@@ -1553,7 +1850,172 @@ def get_ai_config(
         "embed_mode": "cloud" if settings.embed_provider == "gemini" else "local",
         "top_k": settings.top_k,
         "min_score": settings.min_score,
+        "auto_failover": bool(vault.get("auto_failover", False)),
+        "allow_video_default": bool(vault.get("allow_video_default", False)),
     }
+
+
+@app.get("/documents/{file_id}/tech-profile")
+def get_document_tech_profile(
+    file_id: str,
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+) -> dict[str, object]:
+    document = _owned_document(session, file_id, user, min_role="viewer")
+    return interview.extract_tech_profile(session, document)
+
+
+@app.post("/documents/{file_id}/interview/audio/start")
+def start_audio_interview_endpoint(
+    file_id: str,
+    payload: AudioInterviewStartRequest,
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, object]:
+    document = _owned_document(session, file_id, user, min_role="viewer")
+    _enforce_daily_quota(session, user, settings)
+    gen_settings = _resolve_gen_settings(settings, payload.mode, session)
+    try:
+        with _llm_policy(session, gen_settings, task_type="audio_interview", payload=payload):
+            result = interview.start_audio_interview(
+                session,
+                document,
+                tech_tags=payload.tech_tags,
+                role_focus=payload.role_focus,
+                difficulty=payload.difficulty,
+                language=payload.language or "auto",
+                settings=gen_settings,
+            )
+    except FailoverPermissionRequiredError:
+        raise
+    except (OllamaError, GeminiError) as exc:
+        raise HTTPException(status_code=503, detail=llm.sanitize_error_message(exc)) from None
+    _record_usage_start(session, user, "audio_interview", document.file_id)
+    session.commit()
+    return result
+
+
+@app.post("/documents/{file_id}/interview/audio/turn")
+def audio_interview_turn_endpoint(
+    file_id: str,
+    payload: AudioInterviewTurnRequest,
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, object]:
+    document = _owned_document(session, file_id, user, min_role="viewer")
+    _enforce_daily_quota(session, user, settings)
+    gen_settings = _resolve_gen_settings(settings, payload.mode, session)
+    try:
+        with _llm_policy(session, gen_settings, task_type="audio_interview", payload=payload):
+            return interview.evaluate_audio_interview_turn(
+                session,
+                document,
+                question=payload.question,
+                expected_points=payload.expected_points,
+                user_answer=payload.user_answer,
+                tech_tags=payload.tech_tags,
+                history=payload.history,
+                difficulty=payload.difficulty,
+                language=payload.language or "auto",
+                settings=gen_settings,
+            )
+    except FailoverPermissionRequiredError:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    except (OllamaError, GeminiError) as exc:
+        raise HTTPException(status_code=503, detail=llm.sanitize_error_message(exc)) from None
+
+
+@app.post("/audio/transcribe")
+def transcribe_audio_endpoint(
+    audio: Annotated[UploadFile, File(...)],
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    language: Annotated[str | None, Form()] = None,
+) -> dict[str, object]:
+    _ = user
+    load_provider_vault(session, settings)
+    raw_bytes = audio.file.read(25 * 1024 * 1024 + 1)
+    if not raw_bytes or len(raw_bytes) > 25 * 1024 * 1024:
+        raise HTTPException(status_code=422, detail="Audio clip must be between 1 byte and 25 MB.")
+    try:
+        return interview.transcribe_interview_audio(
+            raw_bytes,
+            audio.filename or "answer.webm",
+            language=language or "auto",
+            settings=settings,
+        )
+    except openai_compat.CloudProviderError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=llm.sanitize_error_message(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+
+
+@app.post("/documents/{file_id}/jd/questions")
+def jd_questions_endpoint(
+    file_id: str,
+    payload: JdQuestionsRequest,
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, object]:
+    document = _owned_document(session, file_id, user, min_role="viewer")
+    _enforce_daily_quota(session, user, settings)
+    gen_settings = _resolve_gen_settings(settings, payload.mode, session)
+    try:
+        with _llm_policy(session, gen_settings, task_type="jd_questions", payload=payload):
+            result = interview.generate_jd_questions(
+                session,
+                document,
+                jd_text=payload.jd_text,
+                difficulty=payload.difficulty,
+                language=payload.language or "auto",
+                settings=gen_settings,
+            )
+    except FailoverPermissionRequiredError:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    except (OllamaError, GeminiError) as exc:
+        raise HTTPException(status_code=503, detail=llm.sanitize_error_message(exc)) from None
+    _record_usage_start(session, user, "jd_questions", document.file_id)
+    session.commit()
+    return result
+
+
+@app.post("/documents/{file_id}/questions/ask-inside")
+def ask_inside_question_endpoint(
+    file_id: str,
+    payload: AskInsideQuestionRequest,
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, object]:
+    document = _owned_document(session, file_id, user, min_role="viewer")
+    gen_settings = _resolve_gen_settings(settings, payload.mode, session)
+    try:
+        with _llm_policy(session, gen_settings, task_type="ask_inside", payload=payload):
+            return interview.ask_inside_question(
+                session,
+                document,
+                context_type=payload.context_type,
+                question_text=payload.question_text,
+                user_follow_up=payload.user_follow_up,
+                model_answer=payload.model_answer,
+                user_answer=payload.user_answer,
+                language=payload.language or "auto",
+                settings=gen_settings,
+            )
+    except FailoverPermissionRequiredError:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    except (OllamaError, GeminiError) as exc:
+        raise HTTPException(status_code=503, detail=llm.sanitize_error_message(exc)) from None
 
 
 @app.post("/conversations")
@@ -1720,6 +2182,18 @@ def stream_answer(
                         raise HTTPException(status_code=401, detail="Authentication required.")
                     result = _ask(conversation_id, payload, actor, worker_session, settings, generate=generate)
                     emit({"type": "answer", "result": result})
+            except FailoverPermissionRequiredError as exc:
+                emit({
+                    "type": "error",
+                    "status": exc.status_code,
+                    "detail": str(exc),
+                    "code": exc.code,
+                    "cooldown_seconds": exc.cooldown_seconds,
+                    "failed_slot_id": exc.failed_slot_id,
+                    "failed_slot_label": exc.failed_slot_label,
+                    "available_backup_slot": exc.available_backup_slot,
+                    "backup_label": exc.backup_label,
+                })
             except HTTPException as exc:
                 emit({"type": "error", "status": exc.status_code, "detail": exc.detail})
             except Exception:
@@ -1836,8 +2310,12 @@ def _ask(conversation_id, payload, user, session, settings, *, generate=llm.gene
 
                 index = _DeckScopedIndex()
             answer_kwargs = {"history": history} if history else {}
+            if getattr(payload, "language", None):
+                answer_kwargs["language"] = payload.language
             ask_telemetry: list[dict] = []
-            with gemini.telemetry_context("ask", ask_telemetry.append):
+            with gemini.telemetry_context("ask", ask_telemetry.append), _llm_policy(
+                session, settings, task_type="fast_qa", payload=payload
+            ):
                 if use_cache:
                     result = answer_question(
                         question, index, settings,
@@ -1881,6 +2359,9 @@ def _ask(conversation_id, payload, user, session, settings, *, generate=llm.gene
             "sources": cited_sources,
             "retrieved_sources": retrieved_sources,
         }
+    except FailoverPermissionRequiredError:
+        session.rollback()
+        raise
     except StorageError as exc:
         session.rollback()
         raise HTTPException(status_code=_storage_http_status(exc), detail=str(exc)) from None

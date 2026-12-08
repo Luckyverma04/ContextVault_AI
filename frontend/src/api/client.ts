@@ -1,5 +1,24 @@
 export type UploadStatus = 'UPLOADING' | 'UPLOADED' | 'PROCESSING' | 'READY' | 'FAILED';
 export type AiMode = 'auto' | 'cloud' | 'local';
+export type StudyLanguage = 'auto' | 'english' | 'hinglish' | 'hindi';
+
+export type ProviderSlotKeyInfo = {
+  id: string;
+  label: string;
+  masked_key: string;
+  key_last4: string | null;
+  enabled: boolean;
+};
+
+export type ProviderSlotConfig = {
+  id: string;
+  label: string;
+  description: string;
+  enabled: boolean;
+  model: string;
+  base_url: string;
+  keys: ProviderSlotKeyInfo[];
+};
 
 export type UploadJob = {
   id: string; name: string; status: UploadStatus; size_bytes: number;
@@ -50,6 +69,8 @@ export type AiConfig = {
   embed_mode: 'cloud' | 'local';
   top_k: number;
   min_score: number;
+  auto_failover?: boolean;
+  allow_video_default?: boolean;
 };
 export type RouterTierStatus = {
   tier: string;
@@ -73,8 +94,66 @@ export type AdminAiConfig = {
   top_k: number;
   min_score: number;
   daily_limit?: number;
+  auto_failover?: boolean;
+  allow_video_default?: boolean;
+  provider_slots?: ProviderSlotConfig[];
   router_status?: RouterStatus;
   connection_test?: { ok: boolean; message: string } | null;
+};
+
+export type DocumentTechProfile = {
+  file_id: string;
+  document_name: string;
+  languages: string[];
+  frameworks: string[];
+  suggested_tags: string[];
+  highlights: string[];
+};
+
+export type AudioInterviewStartResponse = {
+  question: string;
+  focus_tag: string;
+  expected_points: string[];
+  interviewer_note: string;
+  tech_tags: string[];
+  citation?: Source | null;
+};
+
+export type AudioInterviewTurnResponse = {
+  score: number;
+  verdict: 'Strong' | 'Partial' | 'Needs Work' | string;
+  strengths: string[];
+  missed_points: string[];
+  improved_answer: string;
+  citations: Source[];
+  next_question: string;
+  next_focus_tag: string;
+  next_expected_points: string[];
+  next_citation?: Source | null;
+};
+
+export type JdQuestionItem = {
+  id: string;
+  question: string;
+  requirement_matched: string;
+  match_status: 'matched' | 'gap' | 'stretch';
+  model_answer: string;
+  difficulty: 'Easy' | 'Medium' | 'Hard';
+  citation?: Source | null;
+};
+
+export type JdQuestionsResponse = {
+  role_title: string;
+  summary: string;
+  matched_skills: string[];
+  skill_gaps: string[];
+  questions: JdQuestionItem[];
+};
+
+export type AskInsideResponse = {
+  answer: string;
+  suggested_follow_ups: string[];
+  citations: Source[];
 };
 export type UsageQuotaSummary = {
   limit: number;
@@ -227,11 +306,34 @@ export type StudyDeckCreateRequest = {
   mode?: AiMode;
 };
 
-export const mockMode = import.meta.env.VITE_USE_MOCK_API !== 'false';
-const base = (import.meta.env.VITE_API_BASE_URL || '/api').replace(/\/$/, '');
+export const mockMode = import.meta.env?.VITE_USE_MOCK_API !== 'false';
+const base = (import.meta.env?.VITE_API_BASE_URL || '/api').replace(/\/$/, '');
 
 export class ApiError extends Error {
-  constructor(public status: number, message: string) { super(message); }
+  status: number;
+  code?: string;
+  cooldown_seconds?: number;
+  failed_slot_id?: string;
+  failed_slot_label?: string;
+  available_backup_slot?: string | null;
+  backup_label?: string | null;
+
+  constructor(
+    status: number,
+    message: string,
+    extra?: {
+      code?: string;
+      cooldown_seconds?: number;
+      failed_slot_id?: string;
+      failed_slot_label?: string;
+      available_backup_slot?: string | null;
+      backup_label?: string | null;
+    },
+  ) {
+    super(message);
+    this.status = status;
+    if (extra) Object.assign(this, extra);
+  }
 }
 
 export function createApi(token = '') {
@@ -241,7 +343,18 @@ export function createApi(token = '') {
     const response = await fetch(`${base}${path}`, { ...init, headers });
     if (!response.ok) {
       const body = await response.json().catch(() => null);
-      throw new ApiError(response.status, typeof body?.detail === 'string' ? body.detail : `Request failed (${response.status}).`);
+      throw new ApiError(
+        response.status,
+        typeof body?.detail === 'string' ? body.detail : `Request failed (${response.status}).`,
+        body && typeof body === 'object' ? {
+          code: typeof body.code === 'string' ? body.code : undefined,
+          cooldown_seconds: typeof body.cooldown_seconds === 'number' ? body.cooldown_seconds : undefined,
+          failed_slot_id: typeof body.failed_slot_id === 'string' ? body.failed_slot_id : undefined,
+          failed_slot_label: typeof body.failed_slot_label === 'string' ? body.failed_slot_label : undefined,
+          available_backup_slot: body.available_backup_slot ?? undefined,
+          backup_label: body.backup_label ?? undefined,
+        } : undefined,
+      );
     }
     return response;
   }
@@ -252,10 +365,21 @@ export function createApi(token = '') {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   });
 
-  async function ask(id: string, question: string, delta: (text: string) => void, signal: AbortSignal, mode?: AiMode, source?: string): Promise<Answer> {
-    const payload: Record<string, string> = { question };
+  async function ask(
+    id: string,
+    question: string,
+    delta: (text: string) => void,
+    signal: AbortSignal,
+    mode?: AiMode,
+    source?: string,
+    options?: { language?: StudyLanguage; approved_fallback?: boolean; target_slot_id?: string },
+  ): Promise<Answer> {
+    const payload: Record<string, unknown> = { question };
     if (mode && mode !== 'auto') payload.mode = mode;
     if (source) payload.source = source;
+    if (options?.language && options.language !== 'auto') payload.language = options.language;
+    if (options?.approved_fallback) payload.approved_fallback = true;
+    if (options?.target_slot_id) payload.target_slot_id = options.target_slot_id;
     const response = await fetchResponse(`/conversations/${id}/ask/stream`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -277,7 +401,16 @@ export function createApi(token = '') {
           newline = pending.indexOf('\n');
           if (!line) continue;
           const event = JSON.parse(line);
-          if (event.type === 'error') throw new ApiError(event.status, event.detail);
+          if (event.type === 'error') {
+            throw new ApiError(event.status, event.detail, {
+              code: event.code,
+              cooldown_seconds: event.cooldown_seconds,
+              failed_slot_id: event.failed_slot_id,
+              failed_slot_label: event.failed_slot_label,
+              available_backup_slot: event.available_backup_slot,
+              backup_label: event.backup_label,
+            });
+          }
           if (event.type === 'answer') return event.result;
           if (event.type === 'delta') delta(event.text);
         }
@@ -320,12 +453,23 @@ export function createApi(token = '') {
     me: () => request<Profile>('/me'),
     aiConfig: () => request<AiConfig>('/system/ai-config'),
     adminAiConfig: () => request<AdminAiConfig>('/admin/ai-config'),
-    updateAdminAiConfig: (payload: { cloud_api_key?: string; clear_key?: boolean; test_connection?: boolean; daily_limit?: number }) =>
+    updateAdminAiConfig: (payload: {
+      cloud_api_key?: string;
+      clear_key?: boolean;
+      test_connection?: boolean;
+      daily_limit?: number;
+      auto_failover?: boolean;
+      allow_video_default?: boolean;
+      provider_updates?: Record<string, Record<string, unknown>>;
+    }) =>
       request<AdminAiConfig>('/admin/ai-config', {
         method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
       }),
-    testAdminAiConfig: (cloud_api_key?: string) =>
-      post<{ ok: boolean; message: string }>('/admin/ai-config/test', cloud_api_key ? { cloud_api_key } : {}),
+    testAdminAiConfig: (input?: string | { cloud_api_key?: string; provider_id?: string; model?: string; base_url?: string }) =>
+      post<{ ok: boolean; message: string }>(
+        '/admin/ai-config/test',
+        typeof input === 'string' ? { cloud_api_key: input } : (input ?? {}),
+      ),
     wakeModels: () => post<{ woken: number; router_status: RouterStatus }>('/admin/models/wake', {}),
     notifications: () => request<NotificationsFeed>('/notifications'),
     analyticsSummary: (days = 14) => request<AnalyticsSummary>(`/analytics/summary?days=${days}`),
@@ -342,20 +486,44 @@ export function createApi(token = '') {
     documents: () => request<VaultDocument[]>('/documents'),
     deleteDocument: (id: string) => request<{ deleted: string }>(`/documents/${encodeURIComponent(id)}`, { method: 'DELETE' }),
     studyKit: (id: string) => request<StudyKitResponse>(`/documents/${encodeURIComponent(id)}/study-kit`),
-    regenerateStudyKit: (id: string, mode?: AiMode, forceRestart?: boolean) =>
+    regenerateStudyKit: (id: string, mode?: AiMode, forceRestart?: boolean, options?: { language?: StudyLanguage; approved_fallback?: boolean; target_slot_id?: string }) =>
       post<StudyKitResponse>(`/documents/${encodeURIComponent(id)}/study-kit/regenerate`, {
         ...(mode ? { mode } : {}),
         ...(forceRestart ? { force_restart: true } : {}),
+        ...(options?.language && options.language !== 'auto' ? { language: options.language } : {}),
+        ...(options?.approved_fallback ? { approved_fallback: true } : {}),
+        ...(options?.target_slot_id ? { target_slot_id: options.target_slot_id } : {}),
       }),
-    evaluateViva: (id: string, payload: VivaEvaluateRequest) =>
+    evaluateViva: (id: string, payload: VivaEvaluateRequest & { language?: StudyLanguage; approved_fallback?: boolean; target_slot_id?: string }) =>
       post<VivaEvaluation>(`/documents/${encodeURIComponent(id)}/viva/evaluate`, payload),
-    generateWeakSpotDrill: (id: string, mode?: AiMode) =>
-      post<WeakSpotDrillResponse>(`/documents/${encodeURIComponent(id)}/study-kit/weak-spot-drill`, mode ? { mode } : {}),
+    generateWeakSpotDrill: (id: string, mode?: AiMode, options?: { language?: StudyLanguage; approved_fallback?: boolean; target_slot_id?: string }) =>
+      post<WeakSpotDrillResponse>(`/documents/${encodeURIComponent(id)}/study-kit/weak-spot-drill`, {
+        ...(mode ? { mode } : {}),
+        ...(options?.language && options.language !== 'auto' ? { language: options.language } : {}),
+        ...(options?.approved_fallback ? { approved_fallback: true } : {}),
+        ...(options?.target_slot_id ? { target_slot_id: options.target_slot_id } : {}),
+      }),
     exportStudyKit: async (id: string, format: 'md' | 'csv') =>
       (await fetchResponse(`/documents/${encodeURIComponent(id)}/study-kit/export?format=${format}`)).blob(),
+    techProfile: (id: string) => request<DocumentTechProfile>(`/documents/${encodeURIComponent(id)}/tech-profile`),
+    startAudioInterview: (id: string, payload: { tech_tags?: string[]; role_focus?: string; difficulty?: 'Easy' | 'Medium' | 'Hard'; language?: StudyLanguage; mode?: AiMode; approved_fallback?: boolean; target_slot_id?: string }) =>
+      post<AudioInterviewStartResponse>(`/documents/${encodeURIComponent(id)}/interview/audio/start`, payload),
+    audioInterviewTurn: (id: string, payload: { question: string; expected_points?: string[]; user_answer: string; tech_tags?: string[]; history?: Array<{ question: string; answer: string }>; difficulty?: 'Easy' | 'Medium' | 'Hard'; language?: StudyLanguage; mode?: AiMode; approved_fallback?: boolean; target_slot_id?: string }) =>
+      post<AudioInterviewTurnResponse>(`/documents/${encodeURIComponent(id)}/interview/audio/turn`, payload),
+    transcribeAudio: async (blob: Blob, filename = 'answer.webm', language?: StudyLanguage) => {
+      const form = new FormData();
+      form.append('audio', blob, filename);
+      if (language && language !== 'auto') form.append('language', language);
+      return request<{ text: string; engine: string }>('/audio/transcribe', { method: 'POST', body: form });
+    },
+    generateJdQuestions: (id: string, payload: { jd_text: string; difficulty?: 'Easy' | 'Medium' | 'Hard'; language?: StudyLanguage; mode?: AiMode; approved_fallback?: boolean; target_slot_id?: string }) =>
+      post<JdQuestionsResponse>(`/documents/${encodeURIComponent(id)}/jd/questions`, payload),
+    askInsideQuestion: (id: string, payload: { context_type: string; question_text: string; user_follow_up: string; model_answer?: string; user_answer?: string; language?: StudyLanguage; mode?: AiMode; approved_fallback?: boolean; target_slot_id?: string }) =>
+      post<AskInsideResponse>(`/documents/${encodeURIComponent(id)}/questions/ask-inside`, payload),
     listStudyDecks: () => request<StudyDeck[]>('/study-decks'),
     getStudyDeck: (deckId: string) => request<StudyDeck>(`/study-decks/${encodeURIComponent(deckId)}`),
-    createStudyDeck: (payload: StudyDeckCreateRequest) => post<StudyDeck>('/study-decks', payload),
+    createStudyDeck: (payload: StudyDeckCreateRequest & { language?: StudyLanguage; approved_fallback?: boolean; target_slot_id?: string }) =>
+      post<StudyDeck>('/study-decks', payload),
     deleteStudyDeck: (deckId: string) => request<{ deleted: string }>(`/study-decks/${encodeURIComponent(deckId)}`, { method: 'DELETE' }),
     saveStudyProgress: (id: string, progress: Partial<StudyProgress> & { quiz_score?: number; quiz_total?: number }) =>
       request<{ file_id: string; progress: StudyProgress }>(`/documents/${encodeURIComponent(id)}/study-progress`, {
@@ -365,8 +533,13 @@ export function createApi(token = '') {
       (await fetchResponse(`/documents/${encodeURIComponent(id)}/preview`, { signal })).blob(),
     jobs: () => request<UploadJob[]>('/uploads'),
     status: (id: string) => request<UploadJob>(`/uploads/${id}`),
-    start: (file: File, fingerprint: string) => post<UploadJob>('/uploads', {
-      filename: file.name, size_bytes: file.size, content_type: file.type || 'application/octet-stream', fingerprint,
+    start: (file: File, fingerprint: string, options?: { allow_video_upload?: boolean; language?: StudyLanguage }) => post<UploadJob>('/uploads', {
+      filename: file.name,
+      size_bytes: file.size,
+      content_type: file.type || 'application/octet-stream',
+      fingerprint,
+      ...(options?.allow_video_upload !== undefined ? { allow_video_upload: options.allow_video_upload } : {}),
+      ...(options?.language && options.language !== 'auto' ? { language: options.language } : {}),
     }),
     chunk,
     complete: (id: string, mode?: AiMode) =>

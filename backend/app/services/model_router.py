@@ -16,9 +16,48 @@ import time
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from app.core.config import Settings, get_db_setting, set_db_setting
+from app.core.config import PROVIDER_SLOTS, Settings, get_db_setting, get_runtime_provider_vault, set_db_setting
+from app.services.ollama import OllamaError
 
 log = logging.getLogger(__name__)
+
+
+class FailoverPermissionRequiredError(OllamaError):
+    """Raised when a rate limit / overload occurs and auto_failover is OFF so the user can approve switching."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int = 429,
+        cooldown_seconds: int = 60,
+        failed_slot_id: str = "",
+        failed_slot_label: str = "Primary Engine",
+        available_backup_slot: str | None = None,
+        backup_label: str | None = None,
+    ):
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = "LIMIT_REACHED_PERMISSION_REQUIRED"
+        self.cooldown_seconds = max(1, int(cooldown_seconds or 60))
+        self.failed_slot_id = failed_slot_id
+        self.failed_slot_label = failed_slot_label
+        self.available_backup_slot = available_backup_slot
+        self.backup_label = backup_label
+
+
+TASK_PROVIDER_PRIORITY: dict[str, tuple[str, ...]] = {
+    "fast_qa": ("fast_edge", "cloud_primary", "backup_router", "deep_neural", "local_vault"),
+    "ask_inside": ("fast_edge", "cloud_primary", "backup_router", "deep_neural", "local_vault"),
+    "quiz": ("fast_edge", "cloud_primary", "backup_router", "deep_neural", "local_vault"),
+    "audio_interview": ("fast_edge", "cloud_primary", "backup_router", "deep_neural", "local_vault"),
+    "audio_stt": ("fast_edge", "local_vault"),
+    "study_kit": ("cloud_primary", "deep_neural", "backup_router", "fast_edge", "local_vault"),
+    "heavy_analysis": ("cloud_primary", "deep_neural", "backup_router", "fast_edge", "local_vault"),
+    "viva_eval": ("cloud_primary", "deep_neural", "fast_edge", "backup_router", "local_vault"),
+    "jd_questions": ("cloud_primary", "deep_neural", "backup_router", "fast_edge", "local_vault"),
+    "default": ("cloud_primary", "fast_edge", "backup_router", "deep_neural", "local_vault"),
+}
 
 _LA_TZ = ZoneInfo("America/Los_Angeles")
 _IST_TZ = ZoneInfo("Asia/Kolkata")
@@ -258,9 +297,114 @@ def available_models(settings: Settings) -> list[str]:
     return [m for m in model_order(settings) if resting_until(m) == 0.0]
 
 
-def router_status(settings: Settings) -> dict[str, Any]:
+def rest_slot(slot_id: str, info: dict[str, Any], *, session=None, key_last4: str = "") -> int:
+    """Put a specific provider key slot (`provider:idx`) into persisted cooldown."""
+    return rest_model(f"slot:{slot_id}", info, session=session, key_last4=key_last4)
+
+
+def slot_resting_until(slot_id: str) -> float:
+    return resting_until(f"slot:{slot_id}")
+
+
+def clear_slot(slot_id: str, *, session=None) -> bool:
+    return clear_model(f"slot:{slot_id}", session=session)
+
+
+def select_candidate_slots(
+    vault: dict | None,
+    task_type: str = "default",
+    *,
+    mode: str = "auto",
+    target_slot_id: str | None = None,
+    skip_slots: set[str] | None = None,
+    settings: Settings | None = None,
+) -> list[dict[str, Any]]:
+    """Return ordered, non-resting provider/key slots suited to `task_type` and `mode`."""
+    resolved_vault = vault or get_runtime_provider_vault(settings)
+    providers = resolved_vault.get("providers") or {}
+    norm_mode = (mode or "auto").strip().lower()
+    if norm_mode in {"ollama", "local"}:
+        lv = providers.get("local_vault") or {}
+        if not lv.get("enabled", True):
+            return []
+        return [{
+            "slot_id": "local_vault:0",
+            "provider": "local_vault",
+            "label": PROVIDER_SLOTS["local_vault"]["label"],
+            "api_key": "",
+            "base_url": lv.get("base_url") or (settings.ollama_url if settings else "http://localhost:11434"),
+            "model": lv.get("model") or (settings.llm_model if settings else "llama3.2"),
+        }]
+
+    priority = TASK_PROVIDER_PRIORITY.get(task_type, TASK_PROVIDER_PRIORITY["default"])
+    include_local = norm_mode == "auto"
+    skipped = skip_slots or set()
+
+    expanded: list[dict[str, Any]] = []
+    for pid in priority:
+        if pid == "local_vault" and not include_local:
+            continue
+        prov = providers.get(pid) or {}
+        if not prov.get("enabled", False):
+            continue
+        base_url = str(prov.get("base_url") or PROVIDER_SLOTS[pid]["default_base_url"]).strip()
+        model = str(prov.get("model") or PROVIDER_SLOTS[pid]["default_model"]).strip()
+        if pid == "local_vault":
+            sid = "local_vault:0"
+            if sid in skipped or slot_resting_until(sid) > 0:
+                continue
+            expanded.append({
+                "slot_id": sid,
+                "provider": pid,
+                "label": PROVIDER_SLOTS[pid]["label"],
+                "api_key": "",
+                "base_url": base_url,
+                "model": model,
+            })
+            continue
+        keys = prov.get("keys") or []
+        for idx, entry in enumerate(keys):
+            if not entry.get("enabled", True):
+                continue
+            api_key = str(entry.get("api_key") or "").strip()
+            if not api_key:
+                continue
+            sid = str(entry.get("id") or f"{pid}:{idx}")
+            if sid in skipped or slot_resting_until(sid) > 0:
+                continue
+            expanded.append({
+                "slot_id": sid,
+                "provider": pid,
+                "label": str(entry.get("label") or f"{PROVIDER_SLOTS[pid]['label']} #{idx + 1}"),
+                "api_key": api_key,
+                "base_url": base_url,
+                "model": model,
+            })
+        # Fallback for cloud_primary when primary lower-Flash tier is configured via Settings directly
+        if pid == "cloud_primary" and settings and settings.gemini_api_key and not keys:
+            sid = "cloud_primary:0"
+            if sid not in skipped and slot_resting_until(sid) == 0.0:
+                expanded.append({
+                    "slot_id": sid,
+                    "provider": "cloud_primary",
+                    "label": "Turbo Cloud Slot A Key #1",
+                    "api_key": settings.gemini_api_key,
+                    "base_url": base_url,
+                    "model": settings.gemini_model or model,
+                })
+
+    if target_slot_id:
+        for idx, slot in enumerate(expanded):
+            if slot["slot_id"] == target_slot_id:
+                return [slot, *expanded[:idx], *expanded[idx + 1 :]]
+    return expanded
+
+
+def router_status(settings: Settings, vault: dict | None = None) -> dict[str, Any]:
     now = time.time()
     models = model_order(settings)
+    resolved_vault = vault or get_runtime_provider_vault(settings)
+    providers = resolved_vault.get("providers") or {}
     with _lock:
         rests = {
             m: {
@@ -272,14 +416,51 @@ def router_status(settings: Settings) -> dict[str, Any]:
             for m in models
             if m in _resting and float(_resting[m].get("until") or 0) > now
         }
+        slot_rests = {
+            k[5:]: {
+                "kind": v.get("kind"),
+                "detail": v.get("detail"),
+                "seconds_left": max(1, int(float(v.get("until") or 0) - now)),
+            }
+            for k, v in _resting.items()
+            if k.startswith("slot:") and float(v.get("until") or 0) > now
+        }
         counts = dict(_usage.get("counts") or {})
+
+    slot_rows: list[dict[str, Any]] = []
+    for pid, meta in PROVIDER_SLOTS.items():
+        prov = providers.get(pid) or {}
+        if pid == "local_vault":
+            if prov.get("enabled", True):
+                slot_rows.append({
+                    "slot_id": "local_vault:0",
+                    "provider": pid,
+                    "label": meta["label"],
+                    "resting": slot_rests.get("local_vault:0"),
+                    "calls_today": counts.get("slot:local_vault:0", 0),
+                })
+            continue
+        for idx, entry in enumerate(prov.get("keys") or []):
+            if not entry.get("enabled", True):
+                continue
+            sid = str(entry.get("id") or f"{pid}:{idx}")
+            slot_rows.append({
+                "slot_id": sid,
+                "provider": pid,
+                "label": str(entry.get("label") or f"{meta['label']} #{idx + 1}"),
+                "resting": slot_rests.get(sid),
+                "calls_today": counts.get(f"slot:{sid}", counts.get(sid, 0)),
+            })
+
     return {
         "cascade": [
             {"tier": f"Tier {i + 1} Flash", "resting": rests.get(m), "calls_today": counts.get(m, 0)}
             for i, m in enumerate(models)
         ],
+        "slots": slot_rows,
+        "auto_failover": bool(resolved_vault.get("auto_failover", False)),
         "active_tiers": sum(1 for m in models if m not in rests),
-        "resting_tiers": len(rests),
+        "resting_tiers": len(rests) + len(slot_rests),
         "next_daily_reset_ist": ist_reset_label(),
     }
 

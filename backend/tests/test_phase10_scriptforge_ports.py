@@ -58,10 +58,21 @@ class _FakeResponse:
 
 @pytest.fixture(autouse=True)
 def _clean_router_and_media():
+    import os
+    from app.core import config as core_config
+    orig_env_key = os.environ.get("GEMINI_API_KEY")
+    core_config._runtime_cloud_api_key = None
+    core_config._runtime_provider_vault = None
     model_router.clear_all()
     model_router.set_fake_faults(None)
     gemini._media_handle_cache.clear()
     yield
+    if orig_env_key is None:
+        os.environ.pop("GEMINI_API_KEY", None)
+    else:
+        os.environ["GEMINI_API_KEY"] = orig_env_key
+    core_config._runtime_cloud_api_key = None
+    core_config._runtime_provider_vault = None
     model_router.clear_all()
     model_router.set_fake_faults(None)
     gemini._media_handle_cache.clear()

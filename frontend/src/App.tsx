@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { ApiError, createApi, mockMode } from './api/client';
 import type {
-  AiConfig, AiMode, AnalyticsSummary, Conversation, Message, Profile, ServerNotificationItem, Source, StudyDeck, StudyKit, StudyProgress, StudyViva, UploadJob, UsageQuotaSummary, VaultDocument, VivaEvaluation, WeakSpotDrillResponse,
+  AiConfig, AiMode, AnalyticsSummary, Conversation, Message, Profile, ServerNotificationItem, Source, StudyDeck, StudyKit, StudyKitResponse, StudyLanguage, StudyProgress, StudyViva, UploadJob, UsageQuotaSummary, VaultDocument, VivaEvaluation, WeakSpotDrillResponse,
 } from './api/client';
 import { mockApi } from './api/mock';
 import { assertResumeFile, fingerprintFile, partSize } from './api/upload';
@@ -12,14 +12,21 @@ import { WorkspaceShell } from './components/WorkspaceShell';
 import { DashboardAnalytics, formatBytes } from './components/DashboardCharts';
 import { BookFlip } from './components/BookFlip';
 import { EngineSelector } from './components/EngineSelector';
-import { SubjectDeckModal } from './components/SubjectDeckModal';
-import { AdminKeyModal } from './components/AdminKeyModal';
-import { CommandSearchModal } from './components/CommandSearchModal';
-import { AnalyticsPanel } from './components/AnalyticsPanel';
-import { ShareModal } from './components/ShareModal';
 import { StudyWorkspace } from './components/StudyWorkspace';
+import { FailoverPromptBanner } from './components/FailoverPromptBanner';
+import type { PendingFailoverPrompt } from './components/FailoverPromptBanner';
 import { sanitizeFilename, triggerDownload } from './utils/exportUtils';
-import { clearUserBrowserState, completionChime } from './utils/chime';
+import { clearUserBrowserState, completionChime, userStorageKey } from './utils/chime';
+
+const SubjectDeckModal = lazy(() => import('./components/SubjectDeckModal').then(m => ({ default: m.SubjectDeckModal })));
+const AdminKeyModal = lazy(() => import('./components/AdminKeyModal').then(m => ({ default: m.AdminKeyModal })));
+const CommandSearchModal = lazy(() => import('./components/CommandSearchModal').then(m => ({ default: m.CommandSearchModal })));
+const AnalyticsPanel = lazy(() => import('./components/AnalyticsPanel').then(m => ({ default: m.AnalyticsPanel })));
+const ShareModal = lazy(() => import('./components/ShareModal').then(m => ({ default: m.ShareModal })));
+
+const EXTRACTABLE_ACCEPT = '.pdf,.docx,.doc,.txt,.md,.csv,.xlsx,.xls,.json,.rtf';
+const VIDEO_AND_DOC_ACCEPT = `${EXTRACTABLE_ACCEPT},.mp4,.mov,.mkv,.webm,.avi,.m4v,.mpeg,.mpg,.mp3,.wav,.m4a,.ogg,.flac,.aac`;
+const VIDEO_EXTS = new Set(['mp4', 'mov', 'mkv', 'webm', 'avi', 'm4v', 'mpeg', 'mpg', 'mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac']);
 
 const tokenKey = 'contextvault.session';
 const sections = ['dashboard', 'study', 'vault', 'chat', 'analytics', 'history', 'settings'] as const;
@@ -182,6 +189,18 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [aiConfig, setAiConfig] = useState<AiConfig | null>(null);
   const [aiMode, setAiMode] = useState<AiMode>('cloud');
+  const langStorageKey = useMemo(() => userStorageKey('contextvault.language', profile?.email), [profile?.email]);
+  const [studyLanguage, setStudyLanguage] = useState<StudyLanguage>(() => {
+    try {
+      const saved = localStorage.getItem(userStorageKey('contextvault.language', profile?.email));
+      if (saved === 'english' || saved === 'hinglish' || saved === 'hindi' || saved === 'auto') return saved;
+    } catch { /* ignore */ }
+    return 'auto';
+  });
+  const [allowVideoUpload, setAllowVideoUpload] = useState(false);
+  const [pendingFailover, setPendingFailover] = useState<PendingFailoverPrompt | null>(null);
+  const [failoverBusy, setFailoverBusy] = useState(false);
+  const studyKitCacheRef = useRef<Map<string, StudyKitResponse>>(new Map());
   const isAdmin = Boolean(profile?.role === 'ADMIN' || profile?.is_admin || mockMode);
   const seenReadyJobsRef = useRef<Set<string> | null>(null);
   const [activeStudyDocId, setActiveStudyDocId] = useState('');
@@ -236,6 +255,37 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
     else setter(message(cause));
   }
 
+  function maybeOfferFailover(
+    cause: unknown,
+    retryFn: (targetSlotId?: string) => Promise<void>,
+  ): boolean {
+    if (cause instanceof ApiError && cause.code === 'LIMIT_REACHED_PERMISSION_REQUIRED') {
+      setPendingFailover({
+        message: cause.message,
+        cooldownSeconds: cause.cooldown_seconds,
+        failedSlotLabel: cause.failed_slot_label,
+        availableBackupSlot: cause.available_backup_slot,
+        backupLabel: cause.backup_label,
+        retry: async targetSlotId => {
+          setFailoverBusy(true);
+          try {
+            setPendingFailover(null);
+            await retryFn(targetSlotId);
+          } finally {
+            setFailoverBusy(false);
+          }
+        },
+      });
+      return true;
+    }
+    return false;
+  }
+
+  function updateStudyLanguage(lang: StudyLanguage) {
+    setStudyLanguage(lang);
+    try { localStorage.setItem(langStorageKey, lang); } catch { /* ignore */ }
+  }
+
   useEffect(() => {
     active.current = true;
     let stopped = false;
@@ -284,6 +334,7 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
       if (!stopped) {
         setAiConfig(cfg);
         if (!cfg.cloud_configured) setAiMode('local');
+        if (cfg.allow_video_default) setAllowVideoUpload(true);
       }
     }).catch(() => undefined);
     const timer = window.setInterval(refresh, 2000);
@@ -336,20 +387,29 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
   useEffect(() => {
     if (!activeStudyDocId) return;
     let stopped = false;
-    setKitLoading(true);
-    setKitError(null);
+    const cached = studyKitCacheRef.current.get(activeStudyDocId);
+    if (cached) {
+      setStudyKit(cached.study_kit);
+      setKitStatus(cached.status);
+      setKitError(cached.error ?? null);
+      setStudyProgress(cached.progress ?? {});
+      setKitLoading(false);
+    } else {
+      setKitLoading(true);
+    }
     setWeakSpotDrill(null);
     setDrillLoading(false);
     setDrillError(null);
     api.studyKit(activeStudyDocId)
       .then(res => {
         if (stopped) return;
+        studyKitCacheRef.current.set(activeStudyDocId, res);
         setStudyKit(res.study_kit);
         setKitStatus(res.status);
         setKitError(res.error ?? null);
         setStudyProgress(res.progress ?? {});
       })
-      .catch(cause => { if (!stopped) report(cause); })
+      .catch(cause => { if (!stopped && !cached) report(cause); })
       .finally(() => { if (!stopped) setKitLoading(false); });
     return () => { stopped = true; };
   }, [api, activeStudyDocId]);
@@ -393,7 +453,7 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
     goTo('study');
   }
 
-  async function regenerateActiveKit(forceRestart = false) {
+  async function regenerateActiveKit(forceRestart = false, failover?: { approved?: boolean; targetSlotId?: string }) {
     if (!activeStudyDocId || regeneratingKit) return;
     const docId = activeStudyDocId;
     setRegeneratingKit(true);
@@ -402,12 +462,18 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
     setDrillLoading(false);
     setKitError(null);
     try {
-      const res = await api.regenerateStudyKit(docId, aiMode, forceRestart);
+      const res = await api.regenerateStudyKit(docId, aiMode, forceRestart, {
+        language: studyLanguage,
+        ...(failover?.approved ? { approved_fallback: true } : {}),
+        ...(failover?.targetSlotId ? { target_slot_id: failover.targetSlotId } : {}),
+      });
       if (docId !== activeStudyDocRef.current) return;
+      studyKitCacheRef.current.set(docId, res);
       setStudyKit(res.study_kit);
       setKitStatus(res.status);
       setStudyProgress(res.progress ?? {});
     } catch (cause) {
+      if (maybeOfferFailover(cause, targetSlotId => regenerateActiveKit(forceRestart, { approved: true, targetSlotId }))) return;
       if (docId === activeStudyDocRef.current) report(cause, msg => setKitError(msg));
     } finally {
       setRegeneratingKit(false);
@@ -429,7 +495,7 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
   }
 
   async function createDeck(title: string, fileIds: string[], mode: AiMode) {
-    const deck = await api.createStudyDeck({ title, file_ids: fileIds, mode });
+    const deck = await api.createStudyDeck({ title, file_ids: fileIds, mode, language: studyLanguage });
     setStudyDecks(decks => [deck, ...decks.filter(d => d.id !== deck.id)]);
     setActiveStudyDocId(deck.id);
     setDeckModalOpen(false);
@@ -461,17 +527,28 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
     triggerDownload(blob, sanitizeFilename(title, format), mimeType);
   }
 
-  async function evaluateVivaItem(item: StudyViva, userAnswer: string): Promise<VivaEvaluation> {
+  async function evaluateVivaItem(item: StudyViva, userAnswer: string, failover?: { approved?: boolean; targetSlotId?: string }): Promise<VivaEvaluation> {
     if (!activeStudyDocId) throw new Error('Select a study document first.');
     const docId = activeStudyDocId;
-    const evaluation = await api.evaluateViva(docId, {
-      question: item.question,
-      model_answer: item.model_answer,
-      user_answer: userAnswer,
-      citations: item.citation ? [item.citation] : [],
-      mode: aiMode,
-      question_id: item.id,
-    });
+    let evaluation: VivaEvaluation;
+    try {
+      evaluation = await api.evaluateViva(docId, {
+        question: item.question,
+        model_answer: item.model_answer,
+        user_answer: userAnswer,
+        citations: item.citation ? [item.citation] : [],
+        mode: aiMode,
+        question_id: item.id,
+        language: studyLanguage,
+        ...(failover?.approved ? { approved_fallback: true } : {}),
+        ...(failover?.targetSlotId ? { target_slot_id: failover.targetSlotId } : {}),
+      });
+    } catch (cause) {
+      maybeOfferFailover(cause, async targetSlotId => {
+        await evaluateVivaItem(item, userAnswer, { approved: true, targetSlotId });
+      });
+      throw cause;
+    }
     const nextProgress = evaluation.progress ?? {
       ...studyProgress,
       viva_scores: {
@@ -487,18 +564,23 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
     return evaluation;
   }
 
-  async function startWeakSpotDrill() {
+  async function startWeakSpotDrill(failover?: { approved?: boolean; targetSlotId?: string }) {
     const targetDocId = activeStudyDocId;
     if (!targetDocId || drillLoading) return;
     setDrillLoading(true);
     const generation = ++drillGeneration.current;
     setDrillError(null);
     try {
-      const drill = await api.generateWeakSpotDrill(targetDocId, aiMode);
+      const drill = await api.generateWeakSpotDrill(targetDocId, aiMode, {
+        language: studyLanguage,
+        ...(failover?.approved ? { approved_fallback: true } : {}),
+        ...(failover?.targetSlotId ? { target_slot_id: failover.targetSlotId } : {}),
+      });
       if (active.current && activeStudyDocRef.current === targetDocId && generation === drillGeneration.current) {
         setWeakSpotDrill(drill);
       }
     } catch (cause) {
+      if (maybeOfferFailover(cause, targetSlotId => startWeakSpotDrill({ approved: true, targetSlotId }))) return;
       if (active.current && activeStudyDocRef.current === targetDocId && generation === drillGeneration.current) {
         report(cause, msg => setDrillError(msg));
       }
@@ -508,6 +590,44 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
       }
     }
   }
+
+  const handleLoadTechProfile = useCallback((docId: string) => api.techProfile(docId), [api]);
+
+  const handleAskInside = useCallback(async (payload: {
+    docId: string;
+    context_type: string;
+    question_text: string;
+    user_follow_up: string;
+    model_answer?: string;
+    user_answer?: string;
+  }) => {
+    try {
+      return await api.askInsideQuestion(payload.docId, {
+        context_type: payload.context_type,
+        question_text: payload.question_text,
+        user_follow_up: payload.user_follow_up,
+        model_answer: payload.model_answer,
+        user_answer: payload.user_answer,
+        language: studyLanguage,
+        mode: aiMode,
+      });
+    } catch (cause) {
+      maybeOfferFailover(cause, async targetSlotId => {
+        await api.askInsideQuestion(payload.docId, {
+          context_type: payload.context_type,
+          question_text: payload.question_text,
+          user_follow_up: payload.user_follow_up,
+          model_answer: payload.model_answer,
+          user_answer: payload.user_answer,
+          language: studyLanguage,
+          mode: aiMode,
+          approved_fallback: true,
+          target_slot_id: targetSlotId,
+        });
+      });
+      throw cause;
+    }
+  }, [api, studyLanguage, aiMode]);
 
   async function upload(files: File[], resume?: UploadJob) {
     if (!files.length || uploadController.current) return;
@@ -520,6 +640,9 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
       for (const file of files) {
         if (!active.current || controller.signal.aborted) break;
         try {
+          if (!allowVideoUpload && VIDEO_EXTS.has(extOf(file.name))) {
+            throw new Error("Video & media uploads are disabled by default to save storage and processing time. Enable 'Allow Video Upload' to upload video files.");
+          }
           if (resume?.status === 'FAILED' && (resume.name !== file.name || resume.size_bytes !== file.size)) {
             throw new Error('Reselect the original file with the same name and size.');
           }
@@ -531,7 +654,7 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
             job = await api.status(resume.id);
             assertResumeFile(job, file.size, fingerprint);
           } else {
-            job = await api.start(file, fingerprint);
+            job = await api.start(file, fingerprint, { allow_video_upload: allowVideoUpload, language: studyLanguage });
           }
           showJob(job);
           while (!controller.signal.aborted && job.status === 'UPLOADING' && job.bytes_received < file.size) {
@@ -609,7 +732,7 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
     }
   }
 
-  async function askQuestion(rawText: string, sourceFilter?: string) {
+  async function askQuestion(rawText: string, sourceFilter?: string, failover?: { approved?: boolean; targetSlotId?: string }) {
     const text = rawText.trim();
     if (!text || chatController.current || loadingHistory) return;
     const controller = new AbortController();
@@ -626,7 +749,11 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
         setConversations(items => [conversation, ...items]);
         id = conversation.id;
       }
-      const result = await api.ask(id, text, delta => setDraft(value => value + delta), controller.signal, aiMode, sourceFilter);
+      const result = await api.ask(id, text, delta => setDraft(value => value + delta), controller.signal, aiMode, sourceFilter, {
+        language: studyLanguage,
+        ...(failover?.approved ? { approved_fallback: true } : {}),
+        ...(failover?.targetSlotId ? { target_slot_id: failover.targetSlotId } : {}),
+      });
       setQuestion('');
       if (id === conversationId) {
         setConversations(items => {
@@ -641,7 +768,9 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
     } catch (cause) {
       if (active.current) {
         if (id && id !== conversationId) setConversationId(id);
-        report(cause);
+        if (!maybeOfferFailover(cause, targetSlotId => askQuestion(text, sourceFilter, { approved: true, targetSlotId }))) {
+          report(cause);
+        }
       }
     } finally {
       chatController.current = undefined;
@@ -705,6 +834,12 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
           <button type="button" className="nav-button py-1 text-xs" onClick={() => { setError(''); setLoadError(''); }}>Dismiss</button>
         </div>
       )}
+
+      <FailoverPromptBanner
+        prompt={pendingFailover}
+        busy={failoverBusy}
+        onCancel={() => setPendingFailover(null)}
+      />
 
       {tab === 'dashboard' && <>
         <header className="relative overflow-hidden rounded-3xl border border-white/15 bg-gradient-to-br from-teal-500/30 via-cyan-950/50 to-emerald-700/25 p-7 shadow-2xl shadow-black/30 backdrop-blur-xl">
@@ -851,11 +986,19 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
           progress={studyProgress}
           aiMode={aiMode}
           aiConfig={aiConfig}
+          language={studyLanguage}
+          onChangeLanguage={updateStudyLanguage}
           onChangeMode={setAiMode}
           onRegenerate={() => void regenerateActiveKit(false)}
           onForceRestart={() => void regenerateActiveKit(true)}
           onSaveProgress={update => void persistStudyProgress(update)}
           onEvaluateViva={evaluateVivaItem}
+          onLoadTechProfile={handleLoadTechProfile}
+          onStartAudioInterview={(docId, payload) => api.startAudioInterview(docId, { ...payload, language: studyLanguage, mode: aiMode })}
+          onAudioInterviewTurn={(docId, payload) => api.audioInterviewTurn(docId, { ...payload, language: studyLanguage, mode: aiMode })}
+          onTranscribeAudio={blob => api.transcribeAudio(blob, 'answer.webm', studyLanguage)}
+          onGenerateJdQuestions={(docId, payload) => api.generateJdQuestions(docId, { ...payload, language: studyLanguage, mode: aiMode })}
+          onAskInside={handleAskInside}
           weakSpotDrill={weakSpotDrill}
           drillLoading={drillLoading}
           drillError={drillError}
@@ -923,9 +1066,15 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
           <Waves />
         </header>
 
-        <input ref={picker} type="file" hidden onChange={event => {
-          void upload(Array.from(event.target.files ?? []), target.current);
-        }} />
+        <input
+          ref={picker}
+          type="file"
+          accept={allowVideoUpload ? VIDEO_AND_DOC_ACCEPT : EXTRACTABLE_ACCEPT}
+          hidden
+          onChange={event => {
+            void upload(Array.from(event.target.files ?? []), target.current);
+          }}
+        />
         <button type="button" disabled={transferring} onClick={() => choose()}
           onDragEnter={event => { event.preventDefault(); setIsDragging(true); }}
           onDragOver={event => { event.preventDefault(); setIsDragging(true); }}
@@ -935,12 +1084,46 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
           {[0, 2, 4].map(delay => <span key={delay} className="ripple-ring" style={{ animationDelay: `${delay}s` }} aria-hidden="true" />)}
           <span className="brand-mark pond-bob relative mx-auto mb-3" aria-hidden="true">↑</span>
           <span className="relative block text-lg font-semibold">
-            {isDragging ? 'Release to upload & generate study kit' : 'Drop PDFs, notes, or lecture videos here'}
+            {isDragging
+              ? 'Release to upload & generate study kit'
+              : allowVideoUpload
+                ? 'Drop PDFs, Docs, Notes, or Video/Audio Lectures here'
+                : 'Drop PDFs, DOCX, Notes, CSV, XLSX, or Markdown here'}
           </span>
           <span className="relative mt-1 block text-sm text-slate-300">
             Pipeline: Uploading → Reading → Creating MCQs &amp; Flashcards → Ready ({aiMode === 'local' ? '🔒 Local Vault Engine' : '⚡ Turbo Cloud Engine'})
           </span>
         </button>
+
+        <div className="surface-row flex flex-wrap items-center justify-between gap-3">
+          <label className="flex items-center gap-2.5 text-sm text-slate-200 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={allowVideoUpload}
+              disabled={transferring}
+              onChange={e => setAllowVideoUpload(e.target.checked)}
+            />
+            <span>
+              <strong>Allow Video Upload</strong>
+              <span className="ml-2 text-xs text-slate-400">
+                {allowVideoUpload
+                  ? 'Enabled: video & audio lectures permitted via resumable checkpoint pipeline.'
+                  : 'OFF by default to save storage and processing time (PDF/DOCX/TXT/MD/CSV/XLSX/JSON/RTF only).'}
+              </span>
+            </span>
+          </label>
+          <select
+            aria-label="Study kit generation language"
+            className="field py-1.5 text-xs"
+            value={studyLanguage}
+            onChange={e => updateStudyLanguage(e.target.value as StudyLanguage)}
+          >
+            <option value="auto">🌐 Auto Language (Match Doc)</option>
+            <option value="english">English</option>
+            <option value="hinglish">Hinglish</option>
+            <option value="hindi">हिन्दी (Hindi)</option>
+          </select>
+        </div>
 
         <EngineSelector mode={aiMode} onChange={setAiMode} aiConfig={aiConfig} disabled={transferring} />
 
@@ -1142,13 +1325,15 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
       </div>}
 
       {tab === 'analytics' && (
-        <AnalyticsPanel
-          summary={analyticsSummary}
-          loading={analyticsLoading}
-          days={analyticsDays}
-          onChangeDays={setAnalyticsDays}
-          onExportCsv={() => api.analyticsCsv(analyticsDays)}
-        />
+        <Suspense fallback={<div className="skeleton h-48" />}>
+          <AnalyticsPanel
+            summary={analyticsSummary}
+            loading={analyticsLoading}
+            days={analyticsDays}
+            onChangeDays={setAnalyticsDays}
+            onExportCsv={() => api.analyticsCsv(analyticsDays)}
+          />
+        </Suspense>
       )}
 
       {tab === 'settings' && <section className="space-y-4">
@@ -1196,44 +1381,52 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
       </section>}
     </WorkspaceShell>
     {isAdmin && adminKeyOpen && (
-      <AdminKeyModal
-        onLoadConfig={() => api.adminAiConfig()}
-        onSaveConfig={payload => api.updateAdminAiConfig(payload)}
-        onTestKey={candidate => api.testAdminAiConfig(candidate)}
-        onWakeModels={() => api.wakeModels()}
-        onUpdated={refreshAiConfig}
-        close={() => setAdminKeyOpen(false)}
-      />
+      <Suspense fallback={null}>
+        <AdminKeyModal
+          onLoadConfig={() => api.adminAiConfig()}
+          onSaveConfig={payload => api.updateAdminAiConfig(payload)}
+          onTestKey={candidate => api.testAdminAiConfig(candidate)}
+          onWakeModels={() => api.wakeModels()}
+          onUpdated={refreshAiConfig}
+          close={() => setAdminKeyOpen(false)}
+        />
+      </Suspense>
     )}
     {searchOpen && (
-      <CommandSearchModal
-        documents={documents}
-        studyDecks={studyDecks}
-        onSelectDoc={id => openStudyDoc(id)}
-        onNavigate={section => goTo(section)}
-        close={() => setSearchOpen(false)}
-      />
+      <Suspense fallback={null}>
+        <CommandSearchModal
+          documents={documents}
+          studyDecks={studyDecks}
+          onSelectDoc={id => openStudyDoc(id)}
+          onNavigate={section => goTo(section)}
+          close={() => setSearchOpen(false)}
+        />
+      </Suspense>
     )}
     {shareTarget && (
-      <ShareModal
-        resourceId={shareTarget.id}
-        resourceName={shareTarget.name}
-        onLoadShares={id => api.listShares(id)}
-        onUpsertShare={(id, email, role) => api.upsertShare(id, email, role)}
-        onRemoveShare={(id, email) => api.removeShare(id, email)}
-        onSetLinkAccess={(id, role) => api.setLinkAccess(id, role)}
-        close={() => setShareTarget(null)}
-      />
+      <Suspense fallback={null}>
+        <ShareModal
+          resourceId={shareTarget.id}
+          resourceName={shareTarget.name}
+          onLoadShares={id => api.listShares(id)}
+          onUpsertShare={(id, email, role) => api.upsertShare(id, email, role)}
+          onRemoveShare={(id, email) => api.removeShare(id, email)}
+          onSetLinkAccess={(id, role) => api.setLinkAccess(id, role)}
+          close={() => setShareTarget(null)}
+        />
+      </Suspense>
     )}
     {deckModalOpen && (
-      <SubjectDeckModal
-        documents={documents}
-        aiMode={aiMode}
-        aiConfig={aiConfig}
-        onChangeMode={setAiMode}
-        onCreate={createDeck}
-        close={() => setDeckModalOpen(false)}
-      />
+      <Suspense fallback={null}>
+        <SubjectDeckModal
+          documents={documents}
+          aiMode={aiMode}
+          aiConfig={aiConfig}
+          onChangeMode={setAiMode}
+          onCreate={createDeck}
+          close={() => setDeckModalOpen(false)}
+        />
+      </Suspense>
     )}
     {citation && <CitationPreview source={citation} token={mockMode ? '' : token} close={() => setCitation(null)} />}
     {selected && (

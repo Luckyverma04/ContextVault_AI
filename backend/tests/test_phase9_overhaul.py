@@ -15,10 +15,20 @@ from app.services import gemini, llm, model_router
 
 
 @pytest.fixture(autouse=True)
-def _reset_model_router_state():
+def _reset_model_router_state(monkeypatch):
+    import os
+    orig_env_key = os.environ.get("GEMINI_API_KEY")
+    core_config._runtime_cloud_api_key = None
+    core_config._runtime_provider_vault = None
     model_router.clear_all()
     model_router.set_fake_faults(None)
     yield
+    if orig_env_key is None:
+        os.environ.pop("GEMINI_API_KEY", None)
+    else:
+        os.environ["GEMINI_API_KEY"] = orig_env_key
+    core_config._runtime_cloud_api_key = None
+    core_config._runtime_provider_vault = None
     model_router.clear_all()
     model_router.set_fake_faults(None)
 
@@ -252,7 +262,7 @@ def test_admin_ai_config_persistence_hot_reload_and_whitelabel_system_config(tmp
     assert reloaded.gemini_api_key == "AIzaSyLiveKey99887766"
 
     # Public /system/ai-config is strictly white-labeled
-    sys_cfg = api_main.get_ai_config(SimpleNamespace(id=uuid.uuid4(), is_admin=False), reloaded)
+    sys_cfg = api_main.get_ai_config(SimpleNamespace(id=uuid.uuid4(), is_admin=False), session, reloaded)
     assert sys_cfg["cloud_configured"] is True
     assert sys_cfg["active_engine"] == "cloud"
     serialized = str(sys_cfg).lower()

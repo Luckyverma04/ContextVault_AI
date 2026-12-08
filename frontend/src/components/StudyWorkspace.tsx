@@ -1,19 +1,25 @@
-import { useEffect, useMemo, useState } from 'react';
+import { lazy, memo, Suspense, useEffect, useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
 import type {
-  AiConfig, AiMode, Message, Source, StudyDeck, StudyFlashcard, StudyKit, StudyMcq, StudyProgress, StudyViva, VaultDocument, VivaEvaluation, WeakSpotDrillResponse,
+  AiConfig, AiMode, AskInsideResponse, AudioInterviewStartResponse, AudioInterviewTurnResponse, DocumentTechProfile, JdQuestionsResponse, Message, Source, StudyDeck, StudyFlashcard, StudyKit, StudyLanguage, StudyMcq, StudyProgress, StudyViva, VaultDocument, VivaEvaluation, WeakSpotDrillResponse,
 } from '../api/client';
 import { CitationMessage } from './CitationPreview';
 import { EngineSelector } from './EngineSelector';
 import { BookFlip } from './BookFlip';
+import { AskInsideDrawer } from './AskInsideDrawer';
 
-type StudyTab = 'summary' | 'quiz' | 'flashcards' | 'viva' | 'tutor';
+const AudioInterviewPanel = lazy(() => import('./AudioInterviewPanel').then(m => ({ default: m.AudioInterviewPanel })));
+const JdQuestionPanel = lazy(() => import('./JdQuestionPanel').then(m => ({ default: m.JdQuestionPanel })));
+
+type StudyTab = 'summary' | 'quiz' | 'flashcards' | 'viva' | 'audio' | 'jd' | 'tutor';
 
 const TABS: { id: StudyTab; label: string }[] = [
   { id: 'summary', label: 'Summary & Notes' },
   { id: 'quiz', label: 'Quiz Mode' },
   { id: 'flashcards', label: '3D Flashcards' },
   { id: 'viva', label: 'Viva & Interview' },
+  { id: 'audio', label: '🎙 AI Audio Interview' },
+  { id: 'jd', label: '🎯 JD Questions' },
   { id: 'tutor', label: 'AI Tutor Chat' },
 ];
 
@@ -34,11 +40,19 @@ export function StudyWorkspace({
   progress,
   aiMode,
   aiConfig,
+  language = 'auto',
+  onChangeLanguage,
   onChangeMode,
   onRegenerate,
   onForceRestart,
   onSaveProgress,
   onEvaluateViva,
+  onLoadTechProfile,
+  onStartAudioInterview,
+  onAudioInterviewTurn,
+  onTranscribeAudio,
+  onGenerateJdQuestions,
+  onAskInside,
   weakSpotDrill,
   drillLoading,
   drillError,
@@ -67,11 +81,19 @@ export function StudyWorkspace({
   progress: StudyProgress;
   aiMode: AiMode;
   aiConfig: AiConfig | null;
+  language?: StudyLanguage;
+  onChangeLanguage?: (lang: StudyLanguage) => void;
   onChangeMode: (mode: AiMode) => void;
   onRegenerate: () => void;
   onForceRestart?: () => void;
   onSaveProgress: (update: Partial<StudyProgress> & { quiz_score?: number; quiz_total?: number }) => void;
   onEvaluateViva: (item: StudyViva, userAnswer: string) => Promise<VivaEvaluation>;
+  onLoadTechProfile: (docId: string) => Promise<DocumentTechProfile>;
+  onStartAudioInterview: (docId: string, payload: { tech_tags: string[]; role_focus?: string; difficulty: 'Easy' | 'Medium' | 'Hard' }) => Promise<AudioInterviewStartResponse>;
+  onAudioInterviewTurn: (docId: string, payload: { question: string; expected_points: string[]; user_answer: string; tech_tags: string[]; history: Array<{ question: string; answer: string }>; difficulty: 'Easy' | 'Medium' | 'Hard' }) => Promise<AudioInterviewTurnResponse>;
+  onTranscribeAudio?: (blob: Blob) => Promise<{ text: string; engine: string }>;
+  onGenerateJdQuestions: (docId: string, payload: { jd_text: string; difficulty: 'Easy' | 'Medium' | 'Hard' }) => Promise<JdQuestionsResponse>;
+  onAskInside: (payload: { docId: string; context_type: string; question_text: string; user_follow_up: string; model_answer?: string; user_answer?: string }) => Promise<AskInsideResponse>;
   weakSpotDrill: WeakSpotDrillResponse | null;
   drillLoading: boolean;
   drillError: string | null;
@@ -221,6 +243,20 @@ export function StudyWorkspace({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {onChangeLanguage && (
+              <select
+                aria-label="Output language"
+                className="field py-2 text-xs"
+                value={language}
+                onChange={e => onChangeLanguage(e.target.value as StudyLanguage)}
+                title="Response & question generation language"
+              >
+                <option value="auto">🌐 Auto (Match Doc)</option>
+                <option value="english">English</option>
+                <option value="hinglish">Hinglish</option>
+                <option value="hindi">हिन्दी (Hindi)</option>
+              </select>
+            )}
             <div className="relative">
               <button
                 type="button"
@@ -328,7 +364,7 @@ export function StudyWorkspace({
         </div>
       )}
 
-      {!kitLoading && !regenerating && !studyKit && tab !== 'tutor' && (
+      {!kitLoading && !regenerating && !studyKit && tab !== 'tutor' && tab !== 'audio' && tab !== 'jd' && (
         <section className="card space-y-4 text-center py-10">
           <h2 className="text-xl font-semibold">
             {kitStatus === 'generating' ? 'Study kit is generating in background…' : 'Study kit not generated yet'}
@@ -353,6 +389,7 @@ export function StudyWorkspace({
       {!kitLoading && !regenerating && studyKit && tab === 'quiz' && (
         <div className="no-print">
           <QuizPlayer
+            docId={activeDocId}
             mcqs={studyKit.mcqs}
             showSourceName={isSubjectDeck}
             weakSpotDrill={weakSpotDrill}
@@ -361,6 +398,7 @@ export function StudyWorkspace({
             weakSpotCount={weakSpotCount}
             onStartWeakSpotDrill={onStartWeakSpotDrill}
             onExitWeakSpotDrill={onExitWeakSpotDrill}
+            onAskInside={onAskInside}
             onOpenCitation={onOpenCitation}
             onRecordMissed={(missedIds, answeredIds) => onSaveProgress({ missed_mcqs: [...new Set([...(progress.missed_mcqs ?? []).filter(id => !answeredIds.includes(id)), ...missedIds])] })}
             onFinish={(score, total, missedIds, isDrill) => {
@@ -390,12 +428,45 @@ export function StudyWorkspace({
       {!kitLoading && !regenerating && studyKit && tab === 'viva' && (
         <div className="no-print">
           <VivaPrepPanel
+            docId={activeDocId}
             questions={studyKit.viva_questions}
             showSourceName={isSubjectDeck}
             progress={progress}
             onEvaluate={onEvaluateViva}
+            onAskInside={onAskInside}
             onOpenCitation={onOpenCitation}
           />
+        </div>
+      )}
+
+      {tab === 'audio' && activeDocId && (
+        <div className="no-print">
+          <Suspense fallback={<div className="skeleton h-48" />}>
+            <AudioInterviewPanel
+              docId={activeDocId}
+              language={language}
+              onLoadTechProfile={onLoadTechProfile}
+              onStartInterview={payload => onStartAudioInterview(activeDocId, payload)}
+              onSubmitTurn={payload => onAudioInterviewTurn(activeDocId, payload)}
+              onTranscribeAudio={onTranscribeAudio}
+              onAskInside={onAskInside}
+              onOpenCitation={onOpenCitation}
+            />
+          </Suspense>
+        </div>
+      )}
+
+      {tab === 'jd' && activeDocId && (
+        <div className="no-print">
+          <Suspense fallback={<div className="skeleton h-48" />}>
+            <JdQuestionPanel
+              docId={activeDocId}
+              docName={activeTitle}
+              onGenerateJd={payload => onGenerateJdQuestions(activeDocId, payload)}
+              onAskInside={onAskInside}
+              onOpenCitation={onOpenCitation}
+            />
+          </Suspense>
         </div>
       )}
 
@@ -453,7 +524,7 @@ function CitationPill({
   );
 }
 
-function SummaryPanel({ kit, showSourceName = false, onOpenCitation }: { kit: StudyKit; showSourceName?: boolean; onOpenCitation: (s: Source) => void }) {
+const SummaryPanel = memo(function SummaryPanel({ kit, showSourceName = false, onOpenCitation }: { kit: StudyKit; showSourceName?: boolean; onOpenCitation: (s: Source) => void }) {
   return (
     <div className="space-y-4">
       <section className="card-hover space-y-2">
@@ -504,9 +575,10 @@ function SummaryPanel({ kit, showSourceName = false, onOpenCitation }: { kit: St
       )}
     </div>
   );
-}
+});
 
 function QuizPlayer({
+  docId,
   mcqs,
   showSourceName = false,
   weakSpotDrill,
@@ -515,10 +587,12 @@ function QuizPlayer({
   weakSpotCount,
   onStartWeakSpotDrill,
   onExitWeakSpotDrill,
+  onAskInside,
   onOpenCitation,
   onRecordMissed,
   onFinish,
 }: {
+  docId: string;
   mcqs: StudyMcq[];
   showSourceName?: boolean;
   weakSpotDrill: WeakSpotDrillResponse | null;
@@ -527,6 +601,7 @@ function QuizPlayer({
   weakSpotCount: number;
   onStartWeakSpotDrill: () => void;
   onExitWeakSpotDrill: () => void;
+  onAskInside: (payload: { docId: string; context_type: string; question_text: string; user_follow_up: string; model_answer?: string }) => Promise<AskInsideResponse>;
   onOpenCitation: (s: Source) => void;
   onRecordMissed: (missedIds: string[], answeredIds: string[]) => void;
   onFinish: (score: number, total: number, missedIds: string[], isDrill: boolean) => void;
@@ -639,6 +714,14 @@ function QuizPlayer({
             <p className="mt-1 text-slate-200">{q.explanation}</p>
           </div>
         )}
+        <AskInsideDrawer
+          docId={docId}
+          contextType="quiz MCQ"
+          questionText={q.question}
+          modelAnswer={`Option ${String.fromCharCode(65 + q.correct_index)}: ${q.options[q.correct_index] ?? ''}. ${q.explanation}`}
+          onAskInside={onAskInside}
+          onOpenCitation={onOpenCitation}
+        />
       </article>
     );
   };
@@ -911,17 +994,21 @@ function FlashcardDeck({
   );
 }
 
-function VivaPrepPanel({
+const VivaPrepPanel = memo(function VivaPrepPanel({
+  docId,
   questions,
   showSourceName = false,
   progress,
   onEvaluate,
+  onAskInside,
   onOpenCitation,
 }: {
+  docId: string;
   questions: StudyKit['viva_questions'];
   showSourceName?: boolean;
   progress: StudyProgress;
   onEvaluate: (item: StudyViva, userAnswer: string) => Promise<VivaEvaluation>;
+  onAskInside: (payload: { docId: string; context_type: string; question_text: string; user_follow_up: string; model_answer?: string; user_answer?: string }) => Promise<AskInsideResponse>;
   onOpenCitation: (s: Source) => void;
 }) {
   const [difficulty, setDifficulty] = useState('ALL');
@@ -1095,6 +1182,15 @@ function VivaPrepPanel({
                     {item.model_answer}
                   </div>
                 )}
+                <AskInsideDrawer
+                  docId={docId}
+                  contextType="viva question"
+                  questionText={item.question}
+                  modelAnswer={item.model_answer}
+                  userAnswer={draftAnswer}
+                  onAskInside={onAskInside}
+                  onOpenCitation={onOpenCitation}
+                />
               </article>
             );
           })}
@@ -1102,9 +1198,9 @@ function VivaPrepPanel({
       )}
     </div>
   );
-}
+});
 
-function TutorChatPanel({
+const TutorChatPanel = memo(function TutorChatPanel({
   documentName,
   suggested,
   messages,
@@ -1229,7 +1325,7 @@ function TutorChatPanel({
       <EngineSelector mode={aiMode} onChange={onChangeMode} aiConfig={aiConfig} disabled={asking} compact />
     </div>
   );
-}
+});
 
 function PrintableStudySheet({
   title,

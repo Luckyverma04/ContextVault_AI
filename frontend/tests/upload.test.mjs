@@ -260,3 +260,77 @@ test('pre-paint theme script, per-user storage isolation, shares, notifications,
   assert.equal(typeof woke.woken, 'number');
   assert.equal(/gemini|ollama/i.test(JSON.stringify(woke)), false);
 });
+
+test('Phase 11: multi-provider key vault, file-first upload gate, Audio Interviewer, JD Engine & Ask Inside', async () => {
+  const { ApiError } = await import('../src/api/client.ts');
+
+  // 1. Multi-provider encrypted vault admin config (100% white-labeled)
+  const adminCfg = await mockApi.updateAdminAiConfig({
+    auto_failover: false,
+    allow_video_default: false,
+    provider_updates: {
+      fast_edge: { add_key: 'sk-edge-test-5678', add_key_label: 'Fast Edge #1' },
+      deep_neural: { add_key: 'sk-deep-test-9012', add_key_label: 'Deep Neural #1' },
+    },
+  });
+  assert.equal(adminCfg.auto_failover, false);
+  assert.equal(adminCfg.allow_video_default, false);
+  assert.ok((adminCfg.provider_slots ?? []).length >= 5);
+  assert.equal(/gemini|groq|openrouter|deepseek|ollama/i.test(JSON.stringify(adminCfg)), false);
+
+  // 2. File-first upload blocks video by default; permits when allow_video_upload is ON
+  const videoFile = new File([new Uint8Array(64)], 'lecture.mp4', { type: 'video/mp4' });
+  const fp = await fingerprintFile(videoFile, new AbortController().signal);
+  await assert.rejects(
+    () => mockApi.start(videoFile, fp, { allow_video_upload: false }),
+    /Video & media uploads are disabled by default/,
+  );
+  const allowedVideoJob = await mockApi.start(videoFile, fp, { allow_video_upload: true, language: 'hinglish' });
+  assert.equal(allowedVideoJob.name, 'lecture.mp4');
+
+  // 3. Extractable doc passes default upload gate
+  const docFile = new File([new Uint8Array(32)], 'resume.pdf', { type: 'application/pdf' });
+  const docJob = await mockApi.start(docFile, await fingerprintFile(docFile, new AbortController().signal));
+  assert.equal(docJob.name, 'resume.pdf');
+
+  // 4. Audio Interviewer + JD Engine + Ask Inside
+  const profile = await mockApi.techProfile(docJob.id);
+  assert.ok(profile.languages.includes('Python'));
+
+  const started = await mockApi.startAudioInterview(docJob.id, { tech_tags: ['Python', 'FastAPI'], language: 'hinglish' });
+  assert.match(started.question, /\[Hinglish\]/);
+
+  const turn = await mockApi.audioInterviewTurn(docJob.id, {
+    question: started.question,
+    user_answer: 'We used connection pooling and permission-gated failover so rate limits never trigger blind retries.',
+    tech_tags: ['Python', 'FastAPI'],
+  });
+  assert.ok(turn.score >= 0 && turn.score <= 10);
+  assert.ok(turn.next_question.length > 0);
+
+  const jd = await mockApi.generateJdQuestions(docJob.id, {
+    jd_text: 'Senior Engineer requiring FastAPI, TypeScript, PostgreSQL, and Distributed Caching.',
+    difficulty: 'Hard',
+  });
+  assert.ok(jd.matched_skills.length > 0);
+  assert.ok(jd.questions.length >= 1);
+
+  const inside = await mockApi.askInsideQuestion(docJob.id, {
+    user_follow_up: 'Explain simpler',
+    question_text: jd.questions[0].question,
+    language: 'english',
+  });
+  assert.ok(inside.answer.length > 0);
+  assert.ok(inside.suggested_follow_ups.length > 0);
+
+  // 5. ApiError preserves permission-based failover metadata cleanly
+  const permErr = new ApiError(429, 'Limit reached', {
+    code: 'LIMIT_REACHED_PERMISSION_REQUIRED',
+    cooldown_seconds: 45,
+    available_backup_slot: 'fast_edge:0',
+    backup_label: 'Fast Edge Engine #1',
+  });
+  assert.equal(permErr.code, 'LIMIT_REACHED_PERMISSION_REQUIRED');
+  assert.equal(permErr.cooldown_seconds, 45);
+  assert.equal(permErr.backup_label, 'Fast Edge Engine #1');
+});

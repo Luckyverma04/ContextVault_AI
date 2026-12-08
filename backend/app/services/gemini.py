@@ -41,7 +41,18 @@ _SESSION.mount("https://", HTTPAdapter(pool_connections=16, pool_maxsize=16))
 
 _telemetry_sink: ContextVar[Callable[[dict], None] | None] = ContextVar("gemini_telemetry_sink", default=None)
 _telemetry_step: ContextVar[str] = ContextVar("gemini_telemetry_step", default="generate")
+_single_hit_mode: ContextVar[bool] = ContextVar("gemini_single_hit_mode", default=False)
 _media_handle_cache: dict[str, dict[str, object]] = {}
+
+
+@contextmanager
+def single_hit_context(enabled: bool = True):
+    """Disable blind retries on 429/503 so pool router handles permission-gated failover."""
+    tok = _single_hit_mode.set(enabled)
+    try:
+        yield
+    finally:
+        _single_hit_mode.reset(tok)
 
 
 @contextmanager
@@ -67,7 +78,18 @@ def _emit_telemetry(entry: dict) -> None:
 
 
 class GeminiError(OllamaError):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        error_kind: str | None = None,
+        cooldown_seconds: int = 60,
+    ):
+        super().__init__(message)
+        self.status_code = status_code
+        self.error_kind = error_kind
+        self.cooldown_seconds = cooldown_seconds
 
 
 def is_context_limit(exc: Exception) -> bool:
@@ -114,7 +136,11 @@ def _explain(response: requests.Response) -> GeminiError:
         hint = " Cloud AI Engine is experiencing temporary high demand. Please retry shortly."
     else:
         hint = ""
-    return GeminiError(f"Cloud AI Engine error {code}.{hint}{detail}")
+    return GeminiError(
+        f"Cloud AI Engine error {code}.{hint}{detail}",
+        status_code=code,
+        error_kind="quota" if code == 429 else ("overloaded" if code >= 500 else "rejected"),
+    )
 
 
 def _retry_delay(attempt: int, response: requests.Response | None = None) -> float:
@@ -137,7 +163,8 @@ def _extract_model_from_path(path: str) -> str:
 
 def _post_with_retries(settings: Settings, path: str, payload: dict, *, max_attempts: int = _RETRY_MAX_ATTEMPTS) -> dict:
     last_exc: GeminiError | None = None
-    attempts = max(1, max_attempts)
+    single_hit = _single_hit_mode.get()
+    attempts = 1 if single_hit else max(1, max_attempts)
     model_name = _extract_model_from_path(path) or settings.gemini_model
     key4 = (settings.gemini_api_key or "")[-4:]
     current_payload = payload
@@ -161,11 +188,13 @@ def _post_with_retries(settings: Settings, path: str, payload: dict, *, max_atte
                 "model_name": model_name, "step": _telemetry_step.get(), "status": "error",
                 "duration_ms": int((time.monotonic() - t0) * 1000), "token_count": 0, "error_kind": info["kind"],
             })
-            if fault_status == 429 and info["kind"] == "minute" and info["wait_sec"] <= 20 and attempt == 0 and attempts > 1:
+            if not single_hit and fault_status == 429 and info["kind"] == "minute" and info["wait_sec"] <= 20 and attempt == 0 and attempts > 1:
                 time.sleep(min(2.0, _retry_delay(attempt, fake_resp)))
                 continue
-            model_router.rest_model(model_name, info, key_last4=key4)
-            if fault_status in _RETRYABLE_STATUS_CODES and info["kind"] == "overloaded" and attempt + 1 < attempts:
+            wait_sec = model_router.rest_model(model_name, info, key_last4=key4)
+            last_exc.cooldown_seconds = wait_sec
+            last_exc.error_kind = str(info["kind"])
+            if not single_hit and fault_status in _RETRYABLE_STATUS_CODES and info["kind"] == "overloaded" and attempt + 1 < attempts:
                 time.sleep(_retry_delay(attempt, fake_resp))
                 continue
             raise last_exc
@@ -175,13 +204,13 @@ def _post_with_retries(settings: Settings, path: str, payload: dict, *, max_atte
                 f"{_BASE}{path}", headers=_headers(settings), json=current_payload, timeout=settings.request_timeout
             )
         except requests.ConnectionError as exc:
-            last_exc = GeminiError("Cannot reach the Cloud AI Engine (network connection error).")
+            last_exc = GeminiError("Cannot reach the Cloud AI Engine (network connection error).", status_code=503, error_kind="overloaded")
             if attempt + 1 < attempts:
                 time.sleep(_retry_delay(attempt))
                 continue
             raise last_exc from exc
         except requests.Timeout as exc:
-            last_exc = GeminiError(f"Cloud AI Engine timed out after {settings.request_timeout:.0f}s.")
+            last_exc = GeminiError(f"Cloud AI Engine timed out after {settings.request_timeout:.0f}s.", status_code=503, error_kind="overloaded")
             if attempt + 1 < attempts:
                 time.sleep(_retry_delay(attempt))
                 continue
@@ -192,23 +221,39 @@ def _post_with_retries(settings: Settings, path: str, payload: dict, *, max_atte
             gen_cfg = current_payload.get("generationConfig")
             if "thinking" in raw_text.lower() and isinstance(gen_cfg, dict) and "thinkingConfig" in gen_cfg:
                 current_payload = {**current_payload, "generationConfig": {k: v for k, v in gen_cfg.items() if k != "thinkingConfig"}}
-                continue
+                # Schema compatibility strip retries once even in single-hit mode.
+                if single_hit:
+                    try:
+                        retry_resp = _post_fn()(
+                            f"{_BASE}{path}", headers=_headers(settings), json=current_payload, timeout=settings.request_timeout
+                        )
+                        if retry_resp.status_code < 400:
+                            response = retry_resp
+                        else:
+                            raise _explain(retry_resp)
+                    except requests.RequestException as exc:
+                        raise GeminiError("Cloud AI Engine request failed after parameter strip.", status_code=503) from exc
+                else:
+                    continue
 
         if response.status_code in _RETRYABLE_STATUS_CODES:
             raw_text = getattr(response, "text", "") or ""
             info = model_router.classify_error(response.status_code, raw_text)
             last_exc = _explain(response)
+            last_exc.error_kind = str(info["kind"])
             _emit_telemetry({
                 "model_name": model_name, "step": _telemetry_step.get(), "status": "error",
                 "duration_ms": int((time.monotonic() - t0) * 1000), "token_count": 0, "error_kind": info["kind"],
             })
-            if info["kind"] == "day":
-                model_router.rest_model(model_name, info, key_last4=key4)
+            if info["kind"] == "day" or single_hit:
+                wait_sec = model_router.rest_model(model_name, info, key_last4=key4)
+                last_exc.cooldown_seconds = wait_sec
                 raise last_exc
             if attempt + 1 < attempts:
                 time.sleep(_retry_delay(attempt, response))
                 continue
-            model_router.rest_model(model_name, info, key_last4=key4)
+            wait_sec = model_router.rest_model(model_name, info, key_last4=key4)
+            last_exc.cooldown_seconds = wait_sec
             raise last_exc
         if response.status_code >= 400:
             raw_text = getattr(response, "text", "") or ""
@@ -258,12 +303,17 @@ def _post_generate_with_fallback(
     build_payload: Callable[[Settings], dict],
 ) -> tuple[dict, str]:
     custom_post = _post is not _ORIG_POST_FN
+    single_hit = _single_hit_mode.get()
     all_models = _model_candidates(settings)
     candidates = all_models if custom_post else model_router.available_models(settings)
     if not candidates:
         raise GeminiError(
-            f"All Cloud AI Engine tiers are currently resting after quota/load limits. Next daily reset at {model_router.ist_reset_label()}."
+            f"All Cloud AI Engine tiers are currently resting after quota/load limits. Next daily reset at {model_router.ist_reset_label()}.",
+            status_code=429,
+            error_kind="day",
         )
+    if single_hit:
+        candidates = candidates[:1]
     last_exc: GeminiError | None = None
     for idx, model_name in enumerate(candidates):
         target_settings = settings if model_name == settings.gemini_model else dataclasses.replace(settings, gemini_model=model_name)

@@ -7,6 +7,31 @@ import re
 _SYSTEM_RULE_BLOCK = re.compile(r"<system_rules>\s*(.*?)\s*</system_rules>\s*", re.DOTALL)
 
 
+SUPPORTED_LANGUAGES = ("auto", "english", "hinglish", "hindi")
+
+
+def normalize_language(raw: str | None) -> str:
+    cleaned = (raw or "auto").strip().lower()
+    if cleaned in {"en", "eng", "english"}:
+        return "english"
+    if cleaned in {"hi", "hin", "hindi"}:
+        return "hindi"
+    if cleaned in {"hinglish", "hi-en", "roman"}:
+        return "hinglish"
+    return "auto"
+
+
+def language_instruction(language: str | None) -> str:
+    lang = normalize_language(language)
+    if lang == "english":
+        return "Respond strictly in clear, natural English."
+    if lang == "hinglish":
+        return "Respond naturally in Hinglish (conversational Hindi written in Roman script mixed with standard English technical terms). Keep technical identifiers and code in English."
+    if lang == "hindi":
+        return "Respond clearly in Hindi (Devanagari script), keeping standard English technical terms or code snippets where helpful."
+    return "Automatically match the primary language of the source document/resume or user prompt."
+
+
 def split_system_prompt(prompt: str) -> tuple[str | None, str]:
     """Separate `<system_rules>...</system_rules>` from the user/context payload when present."""
     match = _SYSTEM_RULE_BLOCK.search(prompt)

@@ -9,6 +9,32 @@ from __future__ import annotations
 import zipfile
 from pathlib import Path
 
+EXTRACTABLE_UPLOAD_EXTENSIONS = frozenset({
+    ".pdf", ".docx", ".doc", ".txt", ".md", ".csv", ".xlsx", ".xls", ".json", ".rtf",
+})
+VIDEO_MEDIA_EXTENSIONS = frozenset({
+    ".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpeg", ".mpg",
+    ".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac",
+})
+
+
+def validate_upload_extension(filename: str, *, allow_video: bool = False) -> None:
+    """Enforce file-first default uploads unless explicit `allow_video` opt-in is enabled."""
+    suffix = Path(filename or "").suffix.lower()
+    if suffix in VIDEO_MEDIA_EXTENSIONS:
+        if not allow_video:
+            raise ValueError(
+                "Video & media uploads are disabled by default to save storage and processing time. "
+                "Enable 'Allow Video Upload' to upload video/media files."
+            )
+        return
+    if suffix not in EXTRACTABLE_UPLOAD_EXTENSIONS:
+        raise ValueError(
+            f"Unsupported file format '{suffix or 'unknown'}'. "
+            "Supported document formats: PDF, DOCX, DOC, TXT, MD, CSV, XLSX, XLS, JSON, RTF."
+        )
+
+
 _SIGNATURES: list[tuple[bytes, int, str]] = [
     (b"\x89PNG\r\n\x1a\n", 0, "png"),
     (b"\xff\xd8\xff", 0, "jpeg"),
