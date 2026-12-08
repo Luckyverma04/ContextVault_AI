@@ -177,7 +177,7 @@ export function StudyWorkspace({
               )}
               {studyKit && (
                 <span className="status-badge" data-status="READY">
-                  {studyKit.provider === 'gemini' ? '⚡ Gemini' : '🔒 Ollama'} · {studyKit.mcqs.length} MCQs · {studyKit.flashcards.length} Cards · {studyKit.viva_questions.length} Viva
+                  {studyKit.provider === 'local' ? '🔒 Local Vault' : '⚡ Turbo Cloud'} · {studyKit.mcqs.length} MCQs · {studyKit.flashcards.length} Cards · {studyKit.viva_questions.length} Viva
                 </span>
               )}
               {progress.best_quiz_pct !== undefined && (
@@ -284,7 +284,7 @@ export function StudyWorkspace({
             <span className="h-4 w-4 animate-spin rounded-full border-2 border-teal-200 border-t-transparent" />
             <span className="text-sm text-teal-100">
               {regenerating
-                ? `Building fresh summary, MCQs, flashcards & viva prep with ${aiMode === 'ollama' ? 'Local Ollama' : 'Fast Gemini'}…`
+                ? `Building fresh summary, MCQs, flashcards & viva prep with ${aiMode === 'local' ? 'Local Vault Engine' : 'Turbo Cloud Engine'}…`
                 : 'Loading study kit…'}
             </span>
           </div>

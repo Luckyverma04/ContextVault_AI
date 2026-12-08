@@ -76,6 +76,30 @@ class AuthService:
     def revoke_all_tokens(user: User) -> None:
         user.token_version += 1
 
+    def register(self, session: Session, email: str, password: str) -> tuple[User, str]:
+        """Register a standard non-admin user and return `(user, access_token)`."""
+        normalized = email.strip().lower() if isinstance(email, str) else ""
+        if not normalized or "@" not in normalized or "." not in normalized.split("@", 1)[-1] or len(normalized) > 320:
+            raise ValueError("Enter a valid email address.")
+        if not isinstance(password, str) or len(password) < 8 or len(password) > 200:
+            raise ValueError("Password must be between 8 and 200 characters.")
+
+        existing = session.execute(select(User).where(func.lower(User.email) == normalized)).scalar_one_or_none()
+        if existing is not None:
+            raise AuthenticationError("An account with this email already exists.")
+
+        user = User(
+            email=normalized,
+            password_hash=self.hasher.hash(password),
+            is_active=True,
+            is_admin=False,
+            token_version=0,
+        )
+        session.add(user)
+        session.flush()
+        token = self.jwt.encode(str(user.id), user.token_version)
+        return user, token
+
 
 def secretsafe_placeholder() -> str:
     """Return a fixed dummy input; it is never accepted as a real credential."""

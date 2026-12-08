@@ -26,7 +26,7 @@ from sqlalchemy import select
 
 from app.api.auth import build_auth_service, get_current_user, get_db_session, require_admin
 from app.auth.security import AuthenticationError
-from app.core.config import Settings, get_settings
+from app.core.config import Settings, get_settings, masked_api_key, persist_cloud_api_key
 from app.db.models import User, UploadJob
 from app.db.models import Conversation, Document
 from app.ingestion.models import FileStatus
@@ -34,7 +34,7 @@ from app.services.answering import answer_question
 from app.services.history import add_message, record_audit
 from app.services.semantic_cache import get_cached_answer, knowledge_fingerprint, put_cached_answer
 from app.db.session import get_engine, get_session_factory
-from app.services import llm, ollama
+from app.services import gemini, llm, ollama
 from app.services.study_kit import (
     STUDY_DECK_SOURCE_TYPE,
     evaluate_viva_answer,
@@ -66,9 +66,22 @@ async def _lifespan(_app: FastAPI):
 app = FastAPI(title="ContextVault AI API", lifespan=_lifespan)
 
 
+EngineMode = Literal["auto", "cloud", "local", "gemini", "ollama"]
+
+
 class LoginRequest(BaseModel):
     email: str
     password: str
+
+
+class AdminAiConfigUpdateRequest(BaseModel):
+    cloud_api_key: str | None = None
+    clear_key: bool = False
+    test_connection: bool = False
+
+
+class AdminAiKeyTestRequest(BaseModel):
+    cloud_api_key: str | None = None
 
 
 class TokenResponse(BaseModel):
@@ -90,7 +103,7 @@ class MessageCreate(BaseModel):
 
 class AskRequest(BaseModel):
     question: str
-    mode: Literal["auto", "gemini", "ollama"] | None = None
+    mode: EngineMode | None = None
     source: str | None = None
 
 
@@ -102,7 +115,12 @@ class UploadCreateRequest(BaseModel):
 
 
 class StudyKitRegenerateRequest(BaseModel):
-    mode: Literal["auto", "gemini", "ollama"] | None = None
+    mode: EngineMode | None = None
+    force_restart: bool = False
+
+
+class UploadRetryRequest(BaseModel):
+    force_restart: bool = False
 
 
 class StudyProgressUpdate(BaseModel):
@@ -116,13 +134,13 @@ class StudyProgressUpdate(BaseModel):
 
 
 class WeakSpotDrillRequest(BaseModel):
-    mode: Literal["auto", "gemini", "ollama"] | None = None
+    mode: EngineMode | None = None
 
 
 class StudyDeckCreateRequest(BaseModel):
     title: str
     file_ids: list[str]
-    mode: Literal["auto", "gemini", "ollama"] | None = None
+    mode: EngineMode | None = None
 
 
 class VivaEvaluateRequest(BaseModel):
@@ -130,8 +148,20 @@ class VivaEvaluateRequest(BaseModel):
     model_answer: str
     user_answer: str
     citations: list[dict[str, object]] = Field(default_factory=list)
-    mode: Literal["auto", "gemini", "ollama"] | None = None
+    mode: EngineMode | None = None
     question_id: str | None = None
+
+
+def _resolve_gen_settings(settings: Settings, mode: str | None) -> Settings:
+    normalized = llm.normalize_mode_alias(mode)
+    if normalized in {"auto", "gemini", "ollama"}:
+        if normalized == "gemini" and not settings.gemini_api_key:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cloud AI Engine is not configured. Ask an administrator to add a Cloud AI API key.",
+            )
+        return dataclasses.replace(settings, llm_provider=normalized)
+    return settings
 
 
 def _open_store(settings: Settings, owner_id: uuid.UUID | None = None) -> PostgresStore:
@@ -247,6 +277,17 @@ def _owned_document(session: Session, file_id: str, user: User, *, lock: bool = 
     return document
 
 
+def _public_kit(kit: object) -> dict[str, object] | None:
+    if not isinstance(kit, dict):
+        return None
+    is_local = str(kit.get("provider") or "").lower() in {"ollama", "local"}
+    return {
+        **kit,
+        "provider": "local" if is_local else "cloud",
+        "model": "Local Vault v2" if is_local else "ContextVault Neural v2",
+    }
+
+
 @app.get("/documents/{file_id}/study-kit")
 def get_study_kit(
     file_id: str,
@@ -255,13 +296,14 @@ def get_study_kit(
 ) -> dict[str, object]:
     document = _owned_document(session, file_id, user)
     meta = document.extra_metadata or {}
-    kit = meta.get("study_kit")
+    raw_kit = meta.get("study_kit")
+    raw_err = meta.get("study_kit_error")
     return {
         "file_id": document.file_id,
         "document_name": document.name,
-        "status": meta.get("study_kit_status") or ("ready" if isinstance(kit, dict) else "missing"),
-        "error": meta.get("study_kit_error"),
-        "study_kit": kit if isinstance(kit, dict) else None,
+        "status": meta.get("study_kit_status") or ("ready" if isinstance(raw_kit, dict) else "missing"),
+        "error": llm.sanitize_error_message(raw_err) if raw_err else None,
+        "study_kit": _public_kit(raw_kit),
         "progress": meta.get("study_progress") if isinstance(meta.get("study_progress"), dict) else {},
     }
 
@@ -275,11 +317,13 @@ def regenerate_study_kit(
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> dict[str, object]:
     document = _owned_document(session, file_id, user, lock=True)
-    gen_settings = settings
-    if payload.mode in {"auto", "gemini", "ollama"}:
-        if payload.mode == "gemini" and not settings.gemini_api_key:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="GEMINI_API_KEY is not configured.")
-        gen_settings = dataclasses.replace(settings, llm_provider=payload.mode)
+    gen_settings = _resolve_gen_settings(settings, payload.mode)
+    if payload.force_restart:
+        reset_meta = dict(document.extra_metadata or {})
+        for key in ("study_kit", "study_kit_checkpoint", "study_kit_error", "study_kit_status"):
+            reset_meta.pop(key, None)
+        document.extra_metadata = reset_meta
+        session.commit()
     try:
         if document.source_type == STUDY_DECK_SOURCE_TYPE:
             from app.db.models import Chunk
@@ -309,14 +353,14 @@ def regenerate_study_kit(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from None
     except (OllamaError, GeminiError) as exc:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from None
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=llm.sanitize_error_message(exc)) from None
     meta = document.extra_metadata or {}
     return {
         "file_id": document.file_id,
         "document_name": document.name,
         "status": "ready",
         "error": None,
-        "study_kit": kit,
+        "study_kit": _public_kit(kit),
         "progress": meta.get("study_progress") if isinstance(meta.get("study_progress"), dict) else {},
     }
 
@@ -396,11 +440,7 @@ def evaluate_viva(
         )
 
     document = _owned_document(session, file_id, user, lock=True)
-    eval_settings = settings
-    if payload.mode in {"auto", "gemini", "ollama"}:
-        if payload.mode == "gemini" and not settings.gemini_api_key:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="GEMINI_API_KEY is not configured.")
-        eval_settings = dataclasses.replace(settings, llm_provider=payload.mode)
+    eval_settings = _resolve_gen_settings(settings, payload.mode)
 
     try:
         evaluation = evaluate_viva_answer(
@@ -413,7 +453,7 @@ def evaluate_viva(
             settings=eval_settings,
         )
     except (OllamaError, GeminiError) as exc:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from None
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=llm.sanitize_error_message(exc)) from None
 
     meta = dict(document.extra_metadata or {})
     progress = dict(meta.get("study_progress") or {})
@@ -447,17 +487,13 @@ def weak_spot_drill(
     payload: WeakSpotDrillRequest | None = None,
 ) -> dict[str, object]:
     document = _owned_document(session, file_id, user, lock=True)
-    gen_settings = settings
     mode = payload.mode if payload is not None else None
-    if mode in {"auto", "gemini", "ollama"}:
-        if mode == "gemini" and not settings.gemini_api_key:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="GEMINI_API_KEY is not configured.")
-        gen_settings = dataclasses.replace(settings, llm_provider=mode)
+    gen_settings = _resolve_gen_settings(settings, mode)
 
     try:
         drill = generate_weak_spot_drill(session, document, gen_settings)
     except (OllamaError, GeminiError) as exc:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from None
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=llm.sanitize_error_message(exc)) from None
 
     record_audit(
         session,
@@ -477,7 +513,8 @@ def weak_spot_drill(
 
 def _deck_payload(deck: Document, *, include_kit: bool = False, session: Session | None = None) -> dict[str, object]:
     meta = deck.extra_metadata if isinstance(deck.extra_metadata, dict) else {}
-    kit = meta.get("study_kit") if isinstance(meta.get("study_kit"), dict) else None
+    raw_kit = meta.get("study_kit") if isinstance(meta.get("study_kit"), dict) else None
+    kit = _public_kit(raw_kit)
     payload: dict[str, object] = {
         "id": deck.file_id,
         "title": deck.name,
@@ -522,11 +559,7 @@ def create_study_deck(
     if not 2 <= len(unique_ids) <= 5:
         raise HTTPException(status_code=422, detail="Select between 2 and 5 documents to combine into a Subject Study Deck.")
 
-    gen_settings = settings
-    if payload.mode in {"auto", "gemini", "ollama"}:
-        if payload.mode == "gemini" and not settings.gemini_api_key:
-            raise HTTPException(status_code=400, detail="GEMINI_API_KEY is not configured.")
-        gen_settings = dataclasses.replace(settings, llm_provider=payload.mode)
+    gen_settings = _resolve_gen_settings(settings, payload.mode)
 
     source_docs: list[Document] = []
     for fid in unique_ids:
@@ -549,7 +582,7 @@ def create_study_deck(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
     except (OllamaError, GeminiError) as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from None
+        raise HTTPException(status_code=503, detail=llm.sanitize_error_message(exc)) from None
 
     deck_id = f"deck-{uuid.uuid4().hex[:24]}"
     digest = hashlib.sha256((f"{user.id}:{title}:" + ",".join(unique_ids)).encode("utf-8")).hexdigest()
@@ -814,7 +847,7 @@ def complete_upload(
     user: Annotated[User, Depends(get_current_user)],
     session: Annotated[Session, Depends(get_db_session)],
     settings: Annotated[Settings, Depends(get_settings)],
-    mode: Literal["auto", "gemini", "ollama"] | None = None,
+    mode: EngineMode | None = None,
 ) -> dict[str, object]:
     job = _visible_upload(session, job_id, user, lock=True)
     if job is None:
@@ -823,8 +856,12 @@ def complete_upload(
         return _upload_details(job)
     if job.bytes_received != job.size_bytes or not job.multipart_upload_id:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Upload is incomplete.")
-    if mode == "gemini" and not settings.gemini_api_key:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="GEMINI_API_KEY is not configured.")
+    resolved_mode = llm.normalize_mode_alias(mode) or "auto"
+    if resolved_mode == "gemini" and not settings.gemini_api_key:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cloud AI Engine is not configured. Ask an administrator to add a Cloud AI API key.",
+        )
     try:
         multipart = type("Multipart", (), {"upload_id": job.multipart_upload_id, "object_key": job.object_key})()
         parts = [(int(item["part_number"]), str(item["etag"])) for item in job.multipart_parts]
@@ -832,7 +869,7 @@ def complete_upload(
     except (KeyError, ObjectStoreError) as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Could not finalize upload.") from exc
     job.status = "UPLOADED"
-    job.engine_mode = mode or "auto"
+    job.engine_mode = resolved_mode
     session.commit()
     enqueue_upload(job.id, settings, engine_mode=job.engine_mode)
     return {"id": str(job.id), "status": job.status, "message": "Uploaded; processing continues in background."}
@@ -846,6 +883,37 @@ def get_upload_status(job_id: uuid.UUID, user: Annotated[User, Depends(get_curre
     folder = job.object_key.rpartition("/")[0].rpartition("/")[2]
     match = re.fullmatch(r"[0-9a-f]{32}-([0-9a-f]{64})", folder)
     return {**_upload_details(job), "fingerprint": match[1] if match else None}
+
+
+@app.post("/uploads/{job_id}/retry")
+def retry_upload(
+    job_id: uuid.UUID,
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    payload: UploadRetryRequest | None = None,
+) -> dict[str, object]:
+    job = _visible_upload(session, job_id, user, lock=True)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Upload job not found.")
+    if job.status != "FAILED" or job.bytes_received != job.size_bytes:
+        raise HTTPException(status_code=409, detail="Only a fully transferred failed upload can be retried.")
+    if payload and payload.force_restart:
+        metadata = dict(job.processing_metadata or {})
+        document_id = metadata.get("document_id")
+        if document_id:
+            document = session.get(Document, str(document_id))
+            if document is not None and (user.is_admin or document.owner_id == user.id):
+                doc_meta = dict(document.extra_metadata or {})
+                for key in ("media_checkpoint", "study_kit_checkpoint", "study_kit_error", "study_kit_status"):
+                    doc_meta.pop(key, None)
+                document.extra_metadata = doc_meta
+        job.processing_metadata = {}
+    job.status = "UPLOADED"
+    job.error_message = None
+    session.commit()
+    enqueue_upload(job.id, settings, engine_mode=job.engine_mode)
+    return _upload_details(job)
 
 
 @app.post("/documents/upload")
@@ -884,7 +952,7 @@ def upload_document(
             )
         return {"file_id": outcome.file_id, "status": outcome.status.value, "chunks": outcome.chunks}
     except OllamaError as exc:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from None
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=llm.sanitize_error_message(exc)) from None
     except StorageError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from None
     finally:
@@ -930,14 +998,132 @@ def login(
     return TokenResponse(access_token=token)
 
 
+@app.post("/auth/register", response_model=TokenResponse, status_code=status.HTTP_201_CREATED)
+def register(
+    payload: LoginRequest,
+    session: Annotated[Session, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> TokenResponse:
+    try:
+        auth = build_auth_service(settings)
+        new_user, token = auth.register(session, payload.email, payload.password)
+        record_audit(
+            session,
+            actor_user_id=new_user.id,
+            action="auth.register",
+            resource_type="user",
+            resource_id=str(new_user.id),
+            metadata={"is_admin": False},
+        )
+        session.commit()
+        return TokenResponse(access_token=token)
+    except AuthenticationError as exc:
+        session.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
+    except ValueError as exc:
+        session.rollback()
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from None
+    except RuntimeError:
+        session.rollback()
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Authentication is not configured.") from None
+
+
 @app.get("/me")
 def me(user: Annotated[User, Depends(get_current_user)]) -> dict[str, object]:
-    return {"id": str(user.id), "email": user.email, "is_active": user.is_active, "is_admin": user.is_admin}
+    return {
+        "id": str(user.id),
+        "email": user.email,
+        "is_active": user.is_active,
+        "is_admin": user.is_admin,
+        "role": "ADMIN" if user.is_admin else "MEMBER",
+    }
 
 
 @app.get("/admin/me")
 def admin_me(user: Annotated[User, Depends(require_admin)]) -> dict[str, object]:
-    return {"id": str(user.id), "email": user.email, "is_admin": user.is_admin}
+    return {"id": str(user.id), "email": user.email, "is_admin": user.is_admin, "role": "ADMIN"}
+
+
+def _admin_ai_config_payload(settings: Settings) -> dict[str, object]:
+    cloud_configured = bool(settings.gemini_api_key)
+    masked_key, key_last4 = masked_api_key(settings.gemini_api_key)
+    active_engine = "cloud" if llm.uses_gemini_for_generation(settings) else "local"
+    return {
+        "cloud_configured": cloud_configured,
+        "masked_key": masked_key,
+        "key_last4": key_last4,
+        "active_engine": active_engine,
+        "cloud_engine_label": "ContextVault Neural v2",
+        "local_engine_label": "Local Vault v2",
+        "retrieval_label": "Hybrid Vector + Keyword",
+        "top_k": settings.top_k,
+        "min_score": settings.min_score,
+    }
+
+
+@app.get("/admin/ai-config")
+def get_admin_ai_config(
+    _admin: Annotated[User, Depends(require_admin)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, object]:
+    return _admin_ai_config_payload(settings)
+
+
+@app.put("/admin/ai-config")
+def update_admin_ai_config(
+    payload: AdminAiConfigUpdateRequest,
+    admin: Annotated[User, Depends(require_admin)],
+    session: Annotated[Session, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, object]:
+    if payload.clear_key:
+        updated_key = persist_cloud_api_key(None)
+    else:
+        raw_key = (payload.cloud_api_key or "").strip()
+        if not raw_key or len(raw_key) < 10 or any(char in raw_key for char in "\r\n\x00"):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Enter a valid Cloud AI API key (at least 10 characters), or choose clear_key.",
+            )
+        updated_key = persist_cloud_api_key(raw_key)
+
+    next_settings = dataclasses.replace(settings, gemini_api_key=updated_key)
+    connection_test: dict[str, object] | None = None
+    if payload.test_connection and updated_key:
+        try:
+            connection_test = gemini.test_connectivity(next_settings)
+        except GeminiError as exc:
+            connection_test = {"ok": False, "message": llm.sanitize_error_message(exc)}
+
+    record_audit(
+        session,
+        actor_user_id=admin.id,
+        action="admin.ai_config.updated",
+        resource_type="system",
+        metadata={"cloud_configured": bool(updated_key), "tested": bool(payload.test_connection)},
+    )
+    session.commit()
+    return {**_admin_ai_config_payload(next_settings), "connection_test": connection_test}
+
+
+@app.post("/admin/ai-config/test")
+def test_admin_ai_config(
+    admin: Annotated[User, Depends(require_admin)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    payload: AdminAiKeyTestRequest | None = None,
+) -> dict[str, object]:
+    _ = admin
+    candidate = ((payload.cloud_api_key if payload is not None else None) or settings.gemini_api_key or "").strip()
+    if not candidate:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No Cloud AI API key provided or configured to test.",
+        )
+    test_settings = dataclasses.replace(settings, gemini_api_key=candidate)
+    try:
+        return gemini.test_connectivity(test_settings)
+    except GeminiError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=llm.sanitize_error_message(exc)) from None
 
 
 @app.get("/system/ai-config")
@@ -945,23 +1131,23 @@ def get_ai_config(
     _user: Annotated[User, Depends(get_current_user)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> dict[str, object]:
-    gemini_ready = bool(settings.gemini_api_key)
-    active_llm = "gemini" if llm.uses_gemini_for_generation(settings) else "ollama"
-    if settings.embed_provider == "gemini" and active_llm == "gemini":
+    cloud_ready = bool(settings.gemini_api_key)
+    uses_cloud_llm = llm.uses_gemini_for_generation(settings)
+    active_engine = "cloud" if uses_cloud_llm else "local"
+    if settings.embed_provider == "gemini" and uses_cloud_llm:
         mode = "cloud"
-    elif settings.embed_provider == "ollama" and active_llm == "ollama":
+    elif settings.embed_provider == "ollama" and not uses_cloud_llm:
         mode = "local"
     else:
         mode = "hybrid"
     return {
         "mode": mode,
-        "llm_provider": settings.llm_provider,
-        "active_llm_provider": active_llm,
-        "embed_provider": settings.embed_provider,
-        "gemini_configured": gemini_ready,
-        "gemini_model": settings.gemini_model,
-        "ollama_llm_model": settings.llm_model,
-        "embed_model": settings.embed_model,
+        "active_engine": active_engine,
+        "cloud_configured": cloud_ready,
+        "cloud_engine_label": "ContextVault Neural v2",
+        "local_engine_label": "Local Vault v2",
+        "retrieval_label": "Hybrid Vector + Keyword",
+        "embed_mode": "cloud" if settings.embed_provider == "gemini" else "local",
         "top_k": settings.top_k,
         "min_score": settings.min_score,
     }
@@ -1166,10 +1352,13 @@ def _ask(conversation_id, payload, user, session, settings, *, generate=llm.gene
     if settings.storage_backend != "postgres":
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Authenticated API requires PostgreSQL storage.")
 
-    requested_mode = getattr(payload, "mode", None)
+    requested_mode = llm.normalize_mode_alias(getattr(payload, "mode", None))
     if requested_mode in {"auto", "gemini", "ollama"} and requested_mode != settings.llm_provider:
         if requested_mode == "gemini" and not settings.gemini_api_key:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="GEMINI_API_KEY is not configured.")
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cloud AI Engine is not configured. Ask an administrator to add a Cloud AI API key.",
+            )
         settings = dataclasses.replace(settings, llm_provider=requested_mode)
 
     prior_rows = sorted(getattr(conversation, "messages", None) or [], key=lambda msg: msg.id)
@@ -1291,6 +1480,6 @@ def _ask(conversation_id, payload, user, session, settings, *, generate=llm.gene
         raise HTTPException(status_code=_storage_http_status(exc), detail=str(exc)) from None
     except OllamaError as exc:
         session.rollback()
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from None
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=llm.sanitize_error_message(exc)) from None
     finally:
         store.close()

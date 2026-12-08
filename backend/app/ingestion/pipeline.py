@@ -158,6 +158,8 @@ def _embed_deduped(
 def ingest_file(
     path: Path, settings: Settings, embed_fn: EmbedFn, store: Store, limits: SafetyLimits,
     *, on_progress: Optional[ProgressFn] = None,
+    media_checkpoint: dict | None = None,
+    save_media_checkpoint: Callable[[dict], None] | None = None,
 ) -> IngestOutcome:
     """Ingest one file into `store` and report what happened."""
     file_id = new_file_id()
@@ -211,7 +213,14 @@ def ingest_file(
     try:
         if on_progress:
             on_progress("extracting", 35, f"Extracting content from {path.name}...")
-        result = run_extractor(source_type, path, limits, ExtractionContext(settings=settings, sha256=sha))
+        result = run_extractor(
+            source_type, path, limits,
+            ExtractionContext(
+                settings=settings, sha256=sha,
+                media_checkpoint=media_checkpoint,
+                save_media_checkpoint=save_media_checkpoint,
+            ),
+        )
         warnings.extend(result.warnings)
         if result.chunks is not None:  # the extractor chose its own boundaries (rows, timestamps)
             pieces = result.chunks
@@ -253,6 +262,8 @@ def ingest_file(
 def ingest_paths(
     paths: Sequence[Path], settings: Settings, embed_fn: EmbedFn, *, save: bool = True,
     store: Optional[Store] = None, on_progress: Optional[ProgressFn] = None,
+    media_checkpoint: dict | None = None,
+    save_media_checkpoint: Callable[[dict], None] | None = None,
 ) -> IngestReport:
     """Ingest files/folders into the configured store (the file backend unless `store` is given).
     Completed work is persisted even if a later file raises (e.g. Ctrl+C)."""
@@ -269,7 +280,14 @@ def ingest_paths(
         report = IngestReport()
         try:
             for path in files:
-                report.outcomes.append(ingest_file(path, settings, embed_fn, store, limits, on_progress=on_progress))
+                report.outcomes.append(
+                    ingest_file(
+                        path, settings, embed_fn, store, limits,
+                        on_progress=on_progress,
+                        media_checkpoint=media_checkpoint,
+                        save_media_checkpoint=save_media_checkpoint,
+                    )
+                )
         finally:
             if save:
                 store.flush()

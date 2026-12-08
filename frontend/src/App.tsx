@@ -13,6 +13,7 @@ import { DashboardAnalytics, formatBytes } from './components/DashboardCharts';
 import { BookFlip } from './components/BookFlip';
 import { EngineSelector } from './components/EngineSelector';
 import { SubjectDeckModal } from './components/SubjectDeckModal';
+import { AdminKeyModal } from './components/AdminKeyModal';
 import { StudyWorkspace } from './components/StudyWorkspace';
 import { sanitizeFilename, triggerDownload } from './utils/exportUtils';
 
@@ -60,6 +61,7 @@ function pipelineStepIndex(job: UploadJob): number {
 export default function App() {
   const [token, setToken] = useState(() => sessionStorage.getItem(tokenKey) ?? '');
   const [profile, setProfile] = useState<Profile | null>(null);
+  const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [sessionAttempt, setSessionAttempt] = useState(0);
@@ -83,13 +85,18 @@ export default function App() {
     return () => { active = false; };
   }, [token, sessionAttempt]);
 
-  async function login(event: FormEvent<HTMLFormElement>) {
+  async function submitAuth(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
+    const email = String(form.get('email'));
+    const password = String(form.get('password'));
     setBusy(true);
     setError('');
     try {
-      const { access_token } = await createApi().login(String(form.get('email')), String(form.get('password')));
+      const apiClient = createApi();
+      const { access_token } = authMode === 'register'
+        ? await apiClient.register(email, password)
+        : await apiClient.login(email, password);
       sessionStorage.setItem(tokenKey, access_token);
       goTo('dashboard');
       setToken(access_token);
@@ -129,17 +136,25 @@ export default function App() {
         <p className="text-sm text-slate-300">Smart Study &amp; Interview Prep Engine</p>
       </div>
     </div>
-    <form className="card relative space-y-4 border-white/15 bg-slate-900/60" onSubmit={login}>
+    <form className="card relative space-y-4 border-white/15 bg-slate-900/60" onSubmit={submitAuth}>
+      <div className="flex gap-2 border-b border-white/10 pb-3">
+        <button type="button" onClick={() => { setAuthMode('login'); setError(''); }} aria-pressed={authMode === 'login'} className="nav-button flex-1 py-1.5 text-xs font-semibold">
+          Sign in
+        </button>
+        <button type="button" onClick={() => { setAuthMode('register'); setError(''); }} aria-pressed={authMode === 'register'} className="nav-button flex-1 py-1.5 text-xs font-semibold">
+          Create account
+        </button>
+      </div>
       <label className="block text-sm text-slate-200">Email
         <input className="field mt-1.5 w-full" name="email" type="email" placeholder="you@company.com" autoComplete="username" required />
       </label>
       <label className="block text-sm text-slate-200">Password
-        <input className="field mt-1.5 w-full" name="password" type="password" placeholder="••••••••" autoComplete="current-password" required />
+        <input className="field mt-1.5 w-full" name="password" type="password" minLength={authMode === 'register' ? 8 : undefined} placeholder={authMode === 'register' ? 'At least 8 characters' : '••••••••'} autoComplete={authMode === 'register' ? 'new-password' : 'current-password'} required />
       </label>
       {error && <p role="alert" className="rounded-xl border border-rose-300/25 bg-rose-500/10 px-3 py-2 text-sm text-rose-200">{error}</p>}
       <button className="primary w-full" disabled={busy}>
         {busy && <span className="h-4 w-4 animate-spin rounded-full border-2 border-slate-950 border-t-transparent" />}
-        {busy ? 'Signing in…' : 'Sign in to study workspace'}
+        {busy ? (authMode === 'register' ? 'Creating account…' : 'Signing in…') : (authMode === 'register' ? 'Create personal study vault' : 'Sign in to study workspace')}
       </button>
     </form>
   </main>;
@@ -151,9 +166,11 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
   const [documents, setDocuments] = useState<VaultDocument[]>([]);
   const [studyDecks, setStudyDecks] = useState<StudyDeck[]>([]);
   const [deckModalOpen, setDeckModalOpen] = useState(false);
+  const [adminKeyOpen, setAdminKeyOpen] = useState(false);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [aiConfig, setAiConfig] = useState<AiConfig | null>(null);
-  const [aiMode, setAiMode] = useState<AiMode>('gemini');
+  const [aiMode, setAiMode] = useState<AiMode>('cloud');
+  const isAdmin = Boolean(profile?.role === 'ADMIN' || profile?.is_admin || mockMode);
   const [activeStudyDocId, setActiveStudyDocId] = useState('');
   const [studyKit, setStudyKit] = useState<StudyKit | null>(null);
   const [kitStatus, setKitStatus] = useState('missing');
@@ -240,7 +257,7 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
     api.aiConfig().then(cfg => {
       if (!stopped) {
         setAiConfig(cfg);
-        if (!cfg.gemini_configured) setAiMode('ollama');
+        if (!cfg.cloud_configured) setAiMode('local');
       }
     }).catch(() => undefined);
     const timer = window.setInterval(refresh, 2000);
@@ -607,8 +624,25 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
     ? `${Math.round(scoredDocs.reduce((sum, d) => sum + (d.study_progress?.best_quiz_pct ?? 0), 0) / scoredDocs.length)}%`
     : '—';
 
+  function refreshAiConfig() {
+    api.aiConfig().then(cfg => {
+      setAiConfig(cfg);
+      setAiMode(cfg.cloud_configured ? 'cloud' : 'local');
+    }).catch(() => undefined);
+  }
+
   return <div className="min-h-screen">
-    <WorkspaceShell tab={tab} profile={profile} jobs={jobs} aiConfig={aiConfig} demo={mockMode} signOut={() => signOut()}>
+    <WorkspaceShell
+      tab={tab}
+      profile={profile}
+      jobs={jobs}
+      studyDecks={studyDecks}
+      aiConfig={aiConfig}
+      demo={mockMode}
+      signOut={() => signOut()}
+      onOpenCreateDeck={() => setDeckModalOpen(true)}
+      onOpenAdminKey={isAdmin ? () => setAdminKeyOpen(true) : undefined}
+    >
       {(error || loadError) && (
         <div role="alert" className="card flex items-center justify-between gap-3 border-rose-300/30 bg-rose-500/10 text-rose-200">
           <span>{error || loadError}</span>
@@ -841,7 +875,7 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
             {isDragging ? 'Release to upload & generate study kit' : 'Drop PDFs, notes, or lecture videos here'}
           </span>
           <span className="relative mt-1 block text-sm text-slate-300">
-            Pipeline: Uploading → Reading → Creating MCQs &amp; Flashcards → Ready ({aiMode === 'ollama' ? 'Local Ollama' : '⚡ Fast Gemini'})
+            Pipeline: Uploading → Reading → Creating MCQs &amp; Flashcards → Ready ({aiMode === 'local' ? '🔒 Local Vault Engine' : '⚡ Turbo Cloud Engine'})
           </span>
         </button>
 
@@ -979,7 +1013,7 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
                 <p className="text-xs text-slate-300">Answers strictly grounded in your uploaded material with clickable citations.</p>
               </div>
               <span className="status-badge" data-status="READY">
-                {aiMode === 'ollama' ? '🔒 Local Ollama' : '⚡ Fast Gemini'}
+                {aiMode === 'local' ? '🔒 Local Vault Engine' : '⚡ Turbo Cloud Engine'}
               </span>
             </div>
 
@@ -1050,10 +1084,17 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
             <div>
               <h1 className="text-2xl font-semibold">Workspace &amp; AI Settings</h1>
               <p className="text-sm text-slate-300">
-                {profile ? `${profile.email} · ${profile.is_admin ? 'Administrator' : 'User'}` : 'Demo mode · browser storage'}
+                {profile ? `${profile.email} · ${(profile.role === 'ADMIN' || profile.is_admin) ? 'Administrator (ADMIN)' : 'Member (USER)'}` : 'Demo mode · browser storage'}
               </p>
             </div>
-            {profile && <button className="danger-button" onClick={() => signOut()}>Sign out</button>}
+            <div className="flex flex-wrap gap-2">
+              {isAdmin && (
+                <button type="button" className="primary text-sm" onClick={() => setAdminKeyOpen(true)}>
+                  Admin API Key Manager
+                </button>
+              )}
+              {profile && <button className="danger-button" onClick={() => signOut()}>Sign out</button>}
+            </div>
           </div>
           <p className="text-sm text-slate-300">
             {mockMode ? 'Set VITE_USE_MOCK_API=false and restart Vite to connect to the live FastAPI backend.' : 'Connected to the live ContextVault API.'}
@@ -1064,23 +1105,32 @@ function Dashboard({ token, profile, signOut }: { token: string; profile: Profil
 
         {aiConfig && <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
           <div className="card-hover space-y-1">
-            <span className="text-xs font-medium uppercase tracking-wider text-teal-200">Default Cloud Model</span>
-            <p className="text-xl font-semibold">{aiConfig.gemini_model}</p>
-            <p className="text-xs text-slate-300">Gemini API: {aiConfig.gemini_configured ? 'Ready (temp 0.15)' : 'Not configured'}</p>
+            <span className="text-xs font-medium uppercase tracking-wider text-teal-200">Turbo Cloud Engine</span>
+            <p className="text-xl font-semibold">{aiConfig.cloud_engine_label}</p>
+            <p className="text-xs text-slate-300">Status: {aiConfig.cloud_configured ? 'Ready (temp 0.15 · Auto-Retry)' : 'Not configured'}</p>
           </div>
           <div className="card-hover space-y-1">
-            <span className="text-xs font-medium uppercase tracking-wider text-amber-200">Optional Local Model</span>
-            <p className="text-xl font-semibold">{aiConfig.ollama_llm_model}</p>
-            <p className="text-xs text-slate-300">Runs offline locally via Ollama</p>
+            <span className="text-xs font-medium uppercase tracking-wider text-amber-200">Local Vault Engine</span>
+            <p className="text-xl font-semibold">{aiConfig.local_engine_label}</p>
+            <p className="text-xs text-slate-300">100% offline private local inference</p>
           </div>
           <div className="card-hover space-y-1">
             <span className="text-xs font-medium uppercase tracking-wider text-violet-200">Retrieval Index</span>
-            <p className="text-xl font-semibold">{aiConfig.embed_model}</p>
-            <p className="text-xs text-slate-300">Provider: {aiConfig.embed_provider} · Top-K: {aiConfig.top_k} · Min score: {aiConfig.min_score}</p>
+            <p className="text-xl font-semibold">{aiConfig.retrieval_label}</p>
+            <p className="text-xs text-slate-300">Mode: {aiConfig.embed_mode === 'cloud' ? 'Cloud Index' : 'Local Private Index'} · Top-K: {aiConfig.top_k} · Min score: {aiConfig.min_score}</p>
           </div>
         </div>}
       </section>}
     </WorkspaceShell>
+    {isAdmin && adminKeyOpen && (
+      <AdminKeyModal
+        onLoadConfig={() => api.adminAiConfig()}
+        onSaveConfig={payload => api.updateAdminAiConfig(payload)}
+        onTestKey={candidate => api.testAdminAiConfig(candidate)}
+        onUpdated={refreshAiConfig}
+        close={() => setAdminKeyOpen(false)}
+      />
+    )}
     {deckModalOpen && (
       <SubjectDeckModal
         documents={documents}
